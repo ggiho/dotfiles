@@ -40,7 +40,7 @@ macOS에서 kanata를 쓰려면 아래가 필요했다.
 
 1. **의존성**: `brew install kanata` + Karabiner VirtualHIDDevice (아래 "처음부터 다시 설치하는 순서" 1~2).
    - kanata는 **v1.12.0 이상**이어야 한다. plist의 `--release-grab-on-lock`은 v1.12.0부터 있는 옵션이다. 이미 설치돼 있어도 `kanata --version`으로 확인하고 낮으면 `brew upgrade kanata` (→ 문제 9).
-   - VHID 드라이버 버전도 kanata가 지원하는 것과 맞아야 한다 (→ 문제 7).
+   - VHID 드라이버 버전도 kanata가 지원하는 것과 맞아야 한다 (→ 문제 7). `install-virtualhiddevice.sh`는 항상 latest(8.x)를 깔고 brew의 kanata 1.12.x는 8.x와 안 붙는다. 그래서 chezmoi의 `run_onchange_after_install-kanata.sh`가 apply 때 1.13 prerelease 바이너리를 `/opt/homebrew/bin/kanata`에 자동 설치한다 (sha256 검증, 실패하면 경고만 남고 brew 1.12.x가 그대로 남는다). 바이너리가 바뀌면 권한을 새로 줘야 하므로 이 스크립트가 끝난 뒤에 3번을 한다.
 2. **데몬 설치**: `sudo ~/.config/kanata/scripts/install-launchd.sh`
    - 부작용: 그 PC의 Karabiner-Elements grabber와 Karabiner 쪽 VHID 데몬을 끈다 (`bootout` + `disable`). 그 PC에서 Karabiner 규칙을 쓰고 있었다면 이 시점부터 동작하지 않는다.
    - 이 시점에는 권한이 없어서 kanata가 떴다가 바로 죽고 launchd가 재시작을 반복한다. 정상이다.
@@ -280,7 +280,7 @@ TOTEM을 연결하고 `sudo kanata --list`로 장치 이름을 확인한다. 현
 
 ### 7. `connect_failed asio.system:2` 무한 반복 (VHID driver가 너무 최신 = IPC 불일치)
 
-> **2026-11-27 갱신:** 회사 MDM이 Karabiner-Elements 17.0.0 + VHID 8.9.0을 설치해 다시 깨졌고, 이번엔 **driver를 내리는 대신 kanata를 올려서** 해결했다. stable 1.13.0이 아직 없어 GitHub `v1.13.0-prerelease-1` 릴리스의 `macos-binaries-arm64.zip` 안 `kanata_macos_arm64`를 `/opt/homebrew/bin/kanata`에 파일로 설치 (`--version`은 `1.13.0-prerelease-2`, protocol 7). 복구 순서: 바이너리 교체 → `sudo ~/.config/kanata/scripts/install-launchd.sh` → Input Monitoring·Accessibility 재허용 (문제 3의 권한 절차). 롤백은 `ln -sf ../Cellar/kanata/1.12.0/bin/kanata /opt/homebrew/bin/kanata` (단 VHID 8.x에선 안 붙는다). stable 1.13.0 출시 후엔 `brew link --overwrite kanata` 뒤 `brew upgrade kanata`.
+> **2026-11-27 갱신:** 회사 MDM이 Karabiner-Elements 17.0.0 + VHID 8.9.0을 설치해 다시 깨졌고, 이번엔 **driver를 내리는 대신 kanata를 올려서** 해결했다. stable 1.13.0이 아직 없어 GitHub `v1.13.0-prerelease-1` 릴리스의 `macos-binaries-arm64.zip` 안 `kanata_macos_arm64`를 `/opt/homebrew/bin/kanata`에 파일로 설치 (`--version`은 `1.13.0-prerelease-2`, protocol 7). 수동 절차이고, chezmoi로 apply하면 `run_onchange_after_install-kanata.sh`가 같은 일을 한다 (새 PC 포함. stable 1.13.0이 나오면 그 스크립트를 지운다). 복구 순서: 바이너리 교체 → `sudo ~/.config/kanata/scripts/install-launchd.sh` → Input Monitoring·Accessibility 재허용 (문제 3의 권한 절차). 롤백은 `ln -sf ../Cellar/kanata/1.12.0/bin/kanata /opt/homebrew/bin/kanata` (단 VHID 8.x에선 안 붙는다). stable 1.13.0 출시 후엔 `brew link --overwrite kanata` 뒤 `brew upgrade kanata`.
 > Karabiner 17.0.0은 grabber가 `Karabiner-Elements.app/Contents/Helpers/` 아래, 사용자 agent 라벨에 `-v3`가 붙는다. `kanata-guard.sh`·`install-launchd.sh`의 패턴을 여기에 맞췄다. 아래는 driver를 kanata 지원 버전으로 내리던 방식(1.12.x 이하)이다.
 
 예시:
