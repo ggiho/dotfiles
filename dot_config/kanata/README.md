@@ -6,6 +6,7 @@
 - 확인일: 2026-03-17
 - 환경: macOS 26.2, Apple Silicon
 - kanata: v1.12.0 이상 (v1.11.0은 plist의 `--release-grab-on-lock`을 몰라서 못 뜬다 → 문제 9)
+- 2026-11-27 현재 실행 중: kanata `v1.13.0-prerelease` 바이너리 + VHID driver 8.9.0 + Karabiner-Elements 17.0.0 (MDM) — 경위는 문제 7의 "2026-11-27 갱신"
 
 ## 현재 파일 구성
 
@@ -278,6 +279,9 @@ TOTEM을 연결하고 `sudo kanata --list`로 장치 이름을 확인한다. 현
 - 새 기기에 적용할 때도 동일하게 버전 이름을 확인해 맞춰야 한다.
 
 ### 7. `connect_failed asio.system:2` 무한 반복 (VHID driver가 너무 최신 = IPC 불일치)
+
+> **2026-11-27 갱신:** 회사 MDM이 Karabiner-Elements 17.0.0 + VHID 8.9.0을 설치해 다시 깨졌고, 이번엔 **driver를 내리는 대신 kanata를 올려서** 해결했다. stable 1.13.0이 아직 없어 GitHub `v1.13.0-prerelease-1` 릴리스의 `macos-binaries-arm64.zip` 안 `kanata_macos_arm64`를 `/opt/homebrew/bin/kanata`에 파일로 설치 (`--version`은 `1.13.0-prerelease-2`, protocol 7). 복구 순서: 바이너리 교체 → `sudo ~/.config/kanata/scripts/install-launchd.sh` → Input Monitoring·Accessibility 재허용 (문제 3의 권한 절차). 롤백은 `ln -sf ../Cellar/kanata/1.12.0/bin/kanata /opt/homebrew/bin/kanata` (단 VHID 8.x에선 안 붙는다). stable 1.13.0 출시 후엔 `brew link --overwrite kanata` 뒤 `brew upgrade kanata`.
+> Karabiner 17.0.0은 grabber가 `Karabiner-Elements.app/Contents/Helpers/` 아래, 사용자 agent 라벨에 `-v3`가 붙는다. `kanata-guard.sh`·`install-launchd.sh`의 패턴을 여기에 맞췄다. 아래는 driver를 kanata 지원 버전으로 내리던 방식(1.12.x 이하)이다.
 
 예시:
 

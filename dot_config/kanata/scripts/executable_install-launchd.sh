@@ -47,12 +47,15 @@ launchctl disable "$KARABINER_GRABBER" 2>/dev/null || true
 for svc in \
   org.pqrs.service.agent.karabiner_console_user_server \
   org.pqrs.service.agent.Karabiner-Core-Service-rev2 \
+  org.pqrs.service.agent.Karabiner-Core-Service-v3 \
+  org.pqrs.service.agent.Karabiner-Console-User-Server-v3 \
   org.pqrs.service.agent.Karabiner-Core-Service; do
   launchctl disable "gui/$KB_UID/$svc" 2>/dev/null || true
   launchctl bootout  "gui/$KB_UID/$svc" 2>/dev/null || true
 done
-pkill -f 'Karabiner-Elements/Karabiner-Core-Service' 2>/dev/null || true
-pkill -f 'bin/karabiner_console_user_server'         2>/dev/null || true
+pkill -f 'Karabiner-Elements.*Karabiner-Core-Service'        2>/dev/null || true
+pkill -f 'Karabiner-Elements.*Karabiner-Console-User-Server' 2>/dev/null || true
+pkill -f 'bin/karabiner_console_user_server'                 2>/dev/null || true
 
 # (b) 회사 VHID 데몬 제거 (우리 local.kanata.vhid만 쓰기 위해)
 launchctl bootout "$KARABINER_VHID" 2>/dev/null || true
