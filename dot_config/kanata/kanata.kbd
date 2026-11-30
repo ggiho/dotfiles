@@ -24,6 +24,11 @@
   )
 )
 
+(definputdevices
+  ;; BLE 장치명이 Kanata에서 깨져 TOTEM은 제조사·제품 ID로 식별한다.
+  1 ((vendor_id 0x1d50) (product_id 0x615e))
+)
+
 (defsrc
   f1 f2 f3 f4 f5 f6 f7 f8 f9 f10 f11 f12
   caps lctl a s d f g h ; x c v rmet rctl j k l i o m , .
@@ -55,7 +60,10 @@
 
   a_hrm    (tap-hold      130 200 a (multi lctl (layer-while-held ctrl-nav)))
   s_hrm    (tap-hold      130 180 s lalt)
-  d_hrm    (tap-hold      130 180 d lmet)
+  ;; TOTEM 펌웨어가 D와 ⌘를 구분하므로 D는 그대로 보낸다.
+  d_hrm    (switch
+             ((device-history 1 1)) d break
+             () (tap-hold 130 180 d lmet) break)
   f_hrm    (tap-hold        0 155 f lsft)
   scln_hrm (tap-hold-press  0 120 ; rsft)
 )
