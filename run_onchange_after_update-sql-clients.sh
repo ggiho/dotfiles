@@ -12,6 +12,12 @@ if ! command -v uv >/dev/null 2>&1; then
   exit 0
 fi
 
+# The warmup below looks the tool up on PATH, but ~/.local/bin is not on PATH while chezmoi applies
+# (it made every warmup fail with 127 and uv print a PATH warning).
+if uv_bin="$(uv tool dir --bin 2>/dev/null)" && [ -n "$uv_bin" ]; then export PATH="$uv_bin:$PATH"; fi
+# --python 3.14: sqlglotc (a mycli dependency) has prebuilt wheels only up to 3.14. Without it uv can pick
+# brew's python@3.15 and fall back to a source build (mypyc, minutes) that fails. Raise it once wheels exist.
+
 update_client() {
   local tool=$1 branch=$2 revision=$3
   shift 3
@@ -40,7 +46,7 @@ update_client() {
     fi
     git -C "$dir" merge --ff-only "$revision" || return 0
   fi
-  if uv tool install --editable "$dir" --force --compile-bytecode "$@"; then
+  if uv tool install --editable "$dir" --force --compile-bytecode --python 3.14 "$@"; then
     # Load Python/native modules during setup, without opening a DB connection.
     "$tool" --version >/dev/null 2>&1 ||
       echo "[WARN] $tool: startup warmup failed; check the installation manually"

@@ -40,7 +40,12 @@ fi
 # 공용 설정에 들어갈 일도 없다. SRC_ROOT 는 DOTFILES_SRC_ROOT 로 덮어쓸 수 있다.
 SRC_ROOT="${DOTFILES_SRC_ROOT:-$HOME/src}"
 if command -v uv &>/dev/null; then
+  # 설치 직후 `$tool --version` 워밍업은 PATH 로 도구를 찾는다. apply 도중에는 ~/.local/bin 이
+  # PATH 에 없어서 그대로 두면 워밍업이 항상 127 로 실패하고 uv 도 PATH 경고를 낸다.
+  if uv_bin="$(uv tool dir --bin 2>/dev/null)" && [ -n "$uv_bin" ]; then export PATH="$uv_bin:$PATH"; fi
   # 4번째 인자부터는 uv tool install 로 그대로 넘어간다 (--with 등).
+  # --python 3.14: mycli 의존 sqlglotc 의 미리 빌드된 wheel 은 3.14 까지만 있다. 안 정하면 uv 가
+  # brew 의 python@3.15 를 골라 소스 빌드(mypyc, 수 분)로 가다 실패한다. 새 Python 의 wheel 이 나오면 올린다.
   install_editable_tool() {
     local tool=$1 repo=$2 branch=$3
     shift 3
@@ -57,12 +62,12 @@ if command -v uv &>/dev/null; then
       if ! git clone --branch "$branch" "$repo" "$dir"; then
         echo "  [WARN] $tool clone 실패 -- 네트워크나 repo 상태를 확인하세요."
         echo "         건너뜀. 수동: git clone -b $branch $repo $dir"
-        echo "               그 뒤: uv tool install --editable $dir --compile-bytecode $*"
+        echo "               그 뒤: uv tool install --editable $dir --compile-bytecode --python 3.14 $*"
         return 0
       fi
     fi
     echo "Installing $tool (editable from $dir)..."
-    if uv tool install --editable "$dir" --force --compile-bytecode "$@"; then
+    if uv tool install --editable "$dir" --force --compile-bytecode --python 3.14 "$@"; then
       # 첫 DB 접속 전에 Python/native 모듈을 초기화한다. DB 연결은 하지 않는다.
       "$tool" --version >/dev/null 2>&1 ||
         echo "  [WARN] $tool 초기화 실패 -- 설치 상태를 확인하세요"
