@@ -20,7 +20,16 @@ load_homebrew() {
 
 if ! load_homebrew; then
   echo 'Installing Homebrew...'
-  /bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh)"
+  # Download first: inside "$(...)" a failed curl hands bash an empty script, which looks like success.
+  brew_installer="$(curl -fsSL https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh)" || {
+    echo 'Could not download the Homebrew installer. Check the network/DNS and rerun this script.' >&2
+    exit 1
+  }
+  # `curl ... | bash` leaves stdin as a pipe, so Homebrew switches to non-interactive mode and
+  # cannot ask for the sudo password. Give it the terminal when there is one.
+  brew_stdin=/dev/stdin
+  if { : </dev/tty; } 2>/dev/null; then brew_stdin=/dev/tty; fi
+  /bin/bash -c "$brew_installer" <"$brew_stdin"
   load_homebrew || {
     echo 'Homebrew was installed, but brew is still not on PATH.' >&2
     echo 'Open a new shell or add brew shellenv to your shell profile, then rerun this script.' >&2
