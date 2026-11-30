@@ -18,6 +18,19 @@ load_homebrew() {
   return 1
 }
 
+# Ask for the sudo password once, here, and keep it valid until this script exits.
+# Homebrew's installer drops the sudo ticket when it finishes, and the cask installs and the kanata
+# step that follow run unattended for a long time; without this each of them stops at its own prompt.
+if sudo -v; then
+  ( while kill -0 "$$" 2>/dev/null; do sudo -n -v 2>/dev/null; sleep 50; done ) &
+  sudo_keepalive=$!
+  trap 'kill "$sudo_keepalive" 2>/dev/null || true' EXIT
+  # Homebrew resets the sudo ticket (sudo --reset-timestamp) the first time a cask needs sudo and asks again
+  # in the middle of the run. The ticket here is the one the user just typed for this install, so tell brew
+  # it was already checked. If a future brew ignores this it only asks once more, as it did before.
+  export HOMEBREW_SUDO_CHECKED=1
+fi
+
 if ! load_homebrew; then
   echo 'Installing Homebrew...'
   # Download first: inside "$(...)" a failed curl hands bash an empty script, which looks like success.
