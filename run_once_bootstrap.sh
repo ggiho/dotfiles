@@ -4,6 +4,11 @@ set -e
 # Brewfile로 패키지 설치
 if [ -f "$HOME/.config/brew/Brewfile" ]; then
   echo "Installing packages from Brewfile..."
+  # 새 Homebrew 는 공식이 아닌 tap 의 formula 를 신뢰 등록 없이는 로드하지 않는다
+  # ("Refusing to load formula ... from untrusted tap"). formula 를 실제로 받는 서드파티 tap
+  # 3곳(macism / terraform / ut)만 신뢰한다. 아직 tap 하기 전이어도 등록된다.
+  brew trust --tap laishulu/homebrew hashicorp/tap ksdme/tap ||
+    echo "  [WARN] brew trust 실패 -- macism, terraform, ut 가 설치되지 않을 수 있습니다"
   # set -e 라서 가드가 없으면 패키지 하나가 실패할 때 스크립트가 여기서 죽고
   # TPM·kanata·Dock 설정이 전부 건너뛰어진다. 실패는 경고로 남기고 계속 간다.
   brew bundle install --file="$HOME/.config/brew/Brewfile" ||
