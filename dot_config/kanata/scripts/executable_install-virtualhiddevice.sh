@@ -39,7 +39,9 @@ trap cleanup EXIT
 pkg=''
 
 if command -v gh >/dev/null 2>&1; then
-  if gh release download --repo "$REPO" --pattern 'Karabiner-DriverKit-VirtualHIDDevice-*.pkg' --dir "$tmp_dir" >/dev/null 2>&1; then
+  # root 로 도는 중이고 sudo 는 HOME 을 유지한다. 그대로 두면 gh 가 사용자 홈에 root 소유
+  # ~/.local/state/gh 를 만들어 이후 사용자 권한의 ~/.local/state 쓰기가 전부 막힌다.
+  if HOME="$tmp_dir" gh release download --repo "$REPO" --pattern 'Karabiner-DriverKit-VirtualHIDDevice-*.pkg' --dir "$tmp_dir" >/dev/null 2>&1; then
     pkgs=("$tmp_dir"/Karabiner-DriverKit-VirtualHIDDevice-*.pkg(N))
     if (( ${#pkgs[@]} > 0 )); then
       pkg="${pkgs[1]}"
