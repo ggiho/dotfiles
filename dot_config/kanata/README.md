@@ -42,6 +42,7 @@ macOS에서 kanata를 쓰려면 아래가 필요했다.
    - kanata는 **v1.12.0 이상**이어야 한다. plist의 `--release-grab-on-lock`은 v1.12.0부터 있는 옵션이다. 이미 설치돼 있어도 `kanata --version`으로 확인하고 낮으면 `brew upgrade kanata` (→ 문제 9).
    - VHID 드라이버 버전도 kanata가 지원하는 것과 맞아야 한다 (→ 문제 7). `install-virtualhiddevice.sh`는 항상 latest(8.x)를 깔고 brew의 kanata 1.12.x는 8.x와 안 붙는다. 그래서 chezmoi의 `run_onchange_after_install-kanata.sh`가 apply 때 1.13 prerelease 바이너리를 `/opt/homebrew/bin/kanata`에 자동 설치한다 (sha256 검증, 실패하면 경고만 남고 brew 1.12.x가 그대로 남는다). 바이너리가 바뀌면 권한을 새로 줘야 하므로 이 스크립트가 끝난 뒤에 3번을 한다.
 2. **데몬 설치**: `sudo ~/.config/kanata/scripts/install-launchd.sh`
+   - chezmoi로 세팅하면 apply의 **맨 마지막** 스크립트(`run_once_after_zz-kanata-launchd.sh`)가 이 명령을 대신 실행한다. VHID 시스템 확장을 시스템 설정(일반 → 로그인 항목 및 확장 프로그램)에서 승인할 때까지 거기서 기다리는데, 다른 설정은 이미 끝난 뒤라서 기다려도 영향이 없다. 승인 없이 중단하면 다음 apply에서 다시 시도한다.
    - 부작용: 그 PC의 Karabiner-Elements grabber와 Karabiner 쪽 VHID 데몬을 끈다 (`bootout` + `disable`). 그 PC에서 Karabiner 규칙을 쓰고 있었다면 이 시점부터 동작하지 않는다.
    - 이 시점에는 권한이 없어서 kanata가 떴다가 바로 죽고 launchd가 재시작을 반복한다. 정상이다.
 3. **권한 두 개를 그 PC 화면에서 허용**한다. SSH로는 못 한다 (macOS 개인정보 보호 권한은 GUI 승인만 된다).

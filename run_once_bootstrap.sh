@@ -92,11 +92,8 @@ else
 fi
 unset _tpm_install
 
-# kanata (keyboard remapper) 설정
-if command -v kanata &>/dev/null && [ -f "$HOME/.config/kanata/scripts/install-launchd.sh" ]; then
-  echo "Installing Kanata VirtualHIDDevice and launchd services..."
-  sudo "$HOME/.config/kanata/scripts/install-launchd.sh"
-fi
+# kanata launchd 설치는 여기가 아니라 apply 맨 끝(run_once_after_zz-kanata-launchd.sh)에서 한다.
+# VHID 시스템 확장 승인을 기다리며 블로킹하기 때문에 중간에 두면 뒤 스크립트가 전부 막힌다.
 
 # Dock 구성
 # `dockutil --remove all` 은 기존 Dock 배치를 되돌릴 수 없게 지운다. 예전에는
