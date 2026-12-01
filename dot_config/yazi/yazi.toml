@@ -1,0 +1,6 @@
+# yz opens files via `sh -c`, where the `vi=nvim` alias doesn't exist, so the preset
+# `${EDITOR:-vi}` falls back to /usr/bin/vi (Vim) because EDITOR is unset.
+[opener]
+edit = [
+	{ run = 'nvim %s', desc = "nvim", for = "unix", block = true },
+]
