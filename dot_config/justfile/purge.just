@@ -9,8 +9,9 @@
 #     just -f ~/.config/justfile/purge.just purge reader audit/restore.sql all dry
 #
 # 이 PC 에만 두는 값 (공개 저장소에 올리지 않는다) :
-#   ~/.config/mysql/hosts       접속 목록. PROD 이름 항목은 TEST 후보에서 빠지고 TEST 호스트 가드에도 쓰인다
-#   ~/.config/mysql/prod-hosts  TEST 로 고르면 안 되는 PROD 엔드포인트 정규식 (한 줄에 하나 · # 주석). 없으면 TEST 선택을 거부한다
+#   ~/.config/mysql/hosts       접속 목록. PROD 이름 항목은 TEST 후보에서 빠지고 TEST 호스트 가드에도 쓰인다.
+#                               TEST 로 고르면 안 되는 PROD 엔드포인트 정규식은 같은 파일의 '# purge-guard: 정규식' 주석 줄 (한 줄에 하나,
+#                               다른 도구는 주석을 건너뛴다). 그 줄이 하나도 없으면 TEST 선택을 거부한다
 #   JUST_PURGE_OPS_DIR          operations 폴더 (기본 : ~/20_Work/*/operations 중 첫 번째)
 #   JUST_PURGE_USER             DB 계정 (기본 : 로그인 이름)
 
@@ -82,25 +83,25 @@ purge env="" file="" pick="" mode="" batch="":
       none)   ;;
       test:?*) IFS=: read -r _ th tp tu <<<"$ENV_"
               # PROD 엔드포인트 · 로컬 터널만 막는다 (TEST 클러스터 이름에도 prod 가 들어 있다). 서버 SID 는 실행기 · sqlstmt 가 다시 본다
-              # PROD 엔드포인트 패턴은 공개 저장소에 둘 수 없어 이 PC 의 ~/.config/mysql/prod-hosts 에서 읽는다 (없거나 깨졌으면 거부)
+              # PROD 엔드포인트 패턴은 공개 저장소에 둘 수 없어 이 PC 의 ~/.config/mysql/hosts 안 '# purge-guard: 정규식' 주석 줄에서 읽는다
+              # (줄이 하나도 없거나 정규식이 깨졌으면 거부). PROD 이름 항목으로 등록된 호스트는 그것대로 아래에서 막는다
               [[ -n "$th" ]] || die "TEST 호스트가 비었다"
               [[ "$th" =~ ^127\.|^localhost$ ]] && die "TEST 로 고른 호스트가 PROD 다 ($th)"
-              GUARD="$HOME/.config/mysql/prod-hosts"
-              [[ -r "$GUARD" ]] || die "PROD 호스트 패턴 파일이 없다 : $GUARD (정규식 한 줄에 하나 · # 주석) — 없으면 TEST 를 고를 수 없다"
+              source "$HOME/.local/lib/db-hosts.sh" || die "db-hosts.sh 를 읽지 못했다"
+              [[ -r "$DB_HOSTS_FILE" ]] || die "mysql/hosts 가 없다 : $DB_HOSTS_FILE"
               npat=0
-              while IFS= read -r pat || [[ -n "$pat" ]]; do
-                [[ -z "${pat//[[:space:]]/}" || "$pat" == \#* ]] && continue
+              while IFS= read -r pat; do
+                [[ -z "${pat//[[:space:]]/}" ]] && continue
                 npat=$((npat+1))
                 rc=0; [[ "$th" =~ $pat ]] || rc=$?
                 (( rc == 0 )) && die "TEST 로 고른 호스트가 PROD 다 ($th)"
-                (( rc == 2 )) && die "prod-hosts 의 정규식이 잘못됐다 : $pat"
-              done < "$GUARD"
-              (( npat > 0 )) || die "prod-hosts 에 패턴이 하나도 없다 : $GUARD"
-              # mysql/hosts 에서 PROD 이름이 붙은 항목의 호스트도 막는다
+                (( rc == 2 )) && die "mysql/hosts 의 purge-guard 정규식이 잘못됐다 : $pat"
+              done < <(/usr/bin/sed -nE 's/^[[:space:]]*#[[:space:]]*purge-guard:[[:space:]]*(.*[^[:space:]])[[:space:]]*$/\1/p' "$DB_HOSTS_FILE")
+              (( npat > 0 )) || die "mysql/hosts 에 '# purge-guard: 정규식' 줄이 하나도 없다 — 없으면 TEST 를 고를 수 없다"
+              # PROD 이름이 붙은 항목(대소문자 구분 부분 일치 · 공용 db_is_prod 의 단어 일치 중 하나)의 호스트도 막는다
               while IFS=: read -r gname ghost _; do
-                [[ -z "$gname" || "$gname" == \#* ]] && continue
-                [[ "$gname" =~ PROD && "$th" == "$ghost" ]] && die "TEST 로 고른 호스트가 PROD 다 ($th = $gname)"
-              done < "$HOME/.config/mysql/hosts"
+                if [[ "$th" == "$ghost" ]] && { [[ "$gname" =~ PROD ]] || db_is_prod "$gname"; }; then die "TEST 로 고른 호스트가 PROD 다 ($th = $gname)"; fi
+              done < <(db_hosts_entries)
               export PURGE_HOST="$th" PURGE_PORT="${tp:-3306}" PURGE_USER="${tu:-$DEFAULT_USER}" ;;
       *) die "환경은 prod | reader | test:HOST[:PORT[:USER]] | none" ;;
     esac
