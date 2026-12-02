@@ -1,0 +1,20 @@
+[tui]
+show_icons = true
+show_windows = true
+pointer = "❯"
+preview = true
+preview_border = "none"
+
+[icons]
+tmux   = { icon = "", color = "magenta" }
+zoxide = { icon = "", color = "blue" }
+
+[default_session]
+preview_command = "CLICOLOR_FORCE=1 /bin/ls -1GF {}"
+
+[[session]]
+name = "dotfiles"
+path = "~/.config"
+icon = ""
+alias = "df"
+alias_auto_connect = true

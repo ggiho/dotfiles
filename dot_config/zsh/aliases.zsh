@@ -14,6 +14,15 @@ alias dow="cd ~/Downloads/"
 alias tf="terraform"
 alias chz="chezmoi"
 alias tconf="vi ~/.config/tmux/tmux.conf"
+unalias so 2>/dev/null
+function so {
+  local -a popup=(tmux display-popup -w 70% -h 90% -E 'sesh picker -i -H')
+  if [[ -n $TMUX ]]; then
+    "${popup[@]}"
+  else
+    tmux new-session -- "${popup[@]}"
+  fi
+}
 alias ali="vi ~/.config/zsh/aliases.zsh"
 alias mk="make"
 alias ibd="./ibdNinja"
