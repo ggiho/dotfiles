@@ -189,6 +189,36 @@ func joinWindow(_ shortcut: Shortcut) {
     }
 }
 
+func queryRows(_ kind: String, _ selectors: [String], fields: String) -> [[String: Any]]? {
+    guard let data = runCLI(["query", kind] + selectors + ["--fields", fields, "--json"]),
+          let response = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+          let result = response["result"] as? [String: Any],
+          let payload = result["payload"] as? [String: Any] else { return nil }
+    return payload[kind] as? [[String: Any]]
+}
+
+// The Canary's shrinkToFit setting resizes the neighbour in the same layout pass.
+func dividerArguments(_ shortcut: Shortcut, indices: [Int], windows: [[String: Any]]) -> [String]? {
+    guard indices.count == 2, shortcut == .narrower || shortcut == .wider,
+          let selected = windows.first(where: { $0["isFocused"] as? Bool == true }),
+          selected["mode"] as? String == "tiling", selected["isFullscreen"] as? Bool == false,
+          let index = selected["columnIndex"] as? Int, indices.contains(index),
+          let id = selected["id"] as? String,
+          let selectedFrame = selected["frame"] as? [String: Any],
+          let selectedX = selectedFrame["x"] as? Double,
+          let other = windows.first(where: { row in
+              row["mode"] as? String == "tiling" && row["isFullscreen"] as? Bool == false
+                  && row["columnIndex"] as? Int == (index == indices[0] ? indices[1] : indices[0])
+          }), let otherFrame = other["frame"] as? [String: Any],
+          let otherX = otherFrame["x"] as? Double,
+          let selectedWidth = selectedFrame["width"] as? Double,
+          let otherWidth = otherFrame["width"] as? Double,
+          selectedX + selectedWidth <= otherX + 1 || otherX + otherWidth <= selectedX + 1
+    else { return nil }
+    let grow = (selectedX > otherX) == (shortcut == .narrower)
+    return ["window", "set-container-primary-span", id, grow ? "+10%" : "-10%"]
+}
+
 func execute(_ shortcut: Shortcut, terminalPID: pid_t? = nil) {
     if shortcut.isJoin { joinWindow(shortcut); return }
     if shortcut.isHorizontalFocus, let terminalPID {
@@ -204,14 +234,22 @@ func execute(_ shortcut: Shortcut, terminalPID: pid_t? = nil) {
         _ = runCLI(args)
         return
     }
-    guard let data = runCLI(["query", "workspaces", "--current", "--fields", "layout", "--format", "json"]),
-          let response = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-          let result = response["result"] as? [String: Any],
-          let payload = result["payload"] as? [String: Any],
-          let workspaces = payload["workspaces"] as? [[String: Any]],
-          let layout = workspaces.first?["layout"] as? String,
-          let args = shortcut.arguments(layout: layout)
-    else { return }
+    guard let workspace = queryRows("workspaces", ["--current"], fields: "id,layout,columns")?.first,
+          let layout = workspace["layout"] as? String else { return }
+    if layout == "niri", shortcut == .narrower || shortcut == .wider,
+       let columns = workspace["columns"] as? [[String: Any]], let id = workspace["id"] as? String {
+        let indices = columns.filter { $0["viewport"] as? String == "intersecting" }
+            .compactMap { $0["index"] as? Int }
+        if indices.count == 2 {
+            guard let windows = queryRows("windows", ["--workspace", id, "--visible"],
+                                          fields: "id,column-index,is-focused,is-fullscreen,mode,frame") else { return }
+            if let args = dividerArguments(shortcut, indices: indices, windows: windows) {
+                _ = runCLI(args)
+                return
+            }
+        }
+    }
+    guard let args = shortcut.arguments(layout: layout) else { return }
     _ = runCLI(args)
 }
 
@@ -263,8 +301,11 @@ enum BorderColorUpdateError: Error {
 }
 
 func updatingBorderColors(in document: String, language: InputLanguage) throws -> String {
-    let sections = try NSRegularExpression(pattern: "(?ms)^\\[borders\\.(color|darkColor)\\][ \\t]*\\r?\\n.*?(?=^\\[|\\z)")
-    let matches = sections.matches(in: document, range: NSRange(document.startIndex..., in: document))
+    let borders = try NSRegularExpression(pattern: #"(?ms)^([ \t]*)borders\s*=\s*\{.*?^\1\},"#)
+    guard let group = borders.firstMatch(in: document, range: NSRange(document.startIndex..., in: document))
+    else { throw BorderColorUpdateError.missingColorSection }
+    let sections = try NSRegularExpression(pattern: #"(?m)^[ \t]*(color|darkColor)[ \t]*=[ \t]*\{[^{}]*\}"#)
+    let matches = sections.matches(in: document, range: group.range)
     guard matches.contains(where: { Range($0.range(at: 1), in: document).map { document[$0] == "color" } == true })
     else { throw BorderColorUpdateError.missingColorSection }
     var result = document
@@ -272,7 +313,7 @@ func updatingBorderColors(in document: String, language: InputLanguage) throws -
         guard let range = Range(match.range, in: result) else { continue }
         var block = String(result[range])
         for (component, target) in language.rgb {
-            let regex = try NSRegularExpression(pattern: "(?m)^" + component + "[ \\t]*=[ \\t]*([^\\r\\n#]+)")
+            let regex = try NSRegularExpression(pattern: #"(?m)^[ \t]*"# + component + #"[ \t]*=[ \t]*([0-9.eE+-]+)(?=[ \t]*[,}])"#)
             guard let found = regex.firstMatch(in: block, range: NSRange(block.startIndex..., in: block)),
                   let valueRange = Range(found.range(at: 1), in: block),
                   let current = Double(block[valueRange].trimmingCharacters(in: .whitespaces)), current.isFinite,
@@ -318,7 +359,7 @@ final class InputBorderController {
         } else {
             root = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".config")
         }
-        let file = root.appendingPathComponent("omniwm/settings.toml").resolvingSymlinksInPath()
+        let file = root.appendingPathComponent("omniwm/settings.luau").resolvingSymlinksInPath()
         do {
             for _ in 0..<3 {
                 let data = try Data(contentsOf: file)
@@ -567,6 +608,18 @@ if CommandLine.arguments.contains("--self-test") {
     assert(exits.observe(["display-a", "display-b"]).isEmpty)
     assert(exits.observe(["display-b"]) == ["display-a"])
     assert(exits.observe([]) == ["display-b"])
+    for rightFocused in [false, true] {
+        let left: [String: Any] = ["id": "0", "mode": "tiling", "isFullscreen": false, "isFocused": !rightFocused,
+                                   "columnIndex": 4, "frame": ["x": 0.0, "width": 500.0]]
+        let right: [String: Any] = ["id": "1", "mode": "tiling", "isFullscreen": false, "isFocused": rightFocused,
+                                    "columnIndex": 5, "frame": ["x": 510.0, "width": 500.0]]
+        let tiles = [left, right]
+        let target = rightFocused ? "1" : "0"
+        assert(dividerArguments(.narrower, indices: [4, 5], windows: tiles) ==
+               ["window", "set-container-primary-span", target, rightFocused ? "+10%" : "-10%"])
+        assert(dividerArguments(.wider, indices: [4, 5], windows: tiles) ==
+               ["window", "set-container-primary-span", target, rightFocused ? "-10%" : "+10%"])
+    }
     // Validate behavior across both layouts and reject an unknown layout.
     assert(Shortcut.narrower.arguments(layout: "niri") == ["command", "set-container-primary-span", "-10%"])
     assert(Shortcut.wider.arguments(layout: "niri") == ["command", "set-container-primary-span", "+10%"])
@@ -662,28 +715,32 @@ if CommandLine.arguments.contains("--self-test") {
     assert(InputLanguage.detect(id: "third-party-korean", languages: ["ko-KR"]) == .korean)
     assert(InputLanguage.detect(id: "unknown", languages: ["ja"]) == nil)
     let document = """
-    # 한영 색상 🎨
-    [borders]
-    width = 5.0
-    [borders.color]
-    red = 0.5372549019607843 # keep comment
-    green = 0.7058823529411765
-    blue = 0.9803921568627451
-    alpha = 0.9
-    [borders.darkColor]
-    red = 0.5372549019607843
-    green = 0.7058823529411765
-    blue = 0.9803921568627451
-    alpha = 1.0
-    [other]
-    red = 0.123
-    shortcut = "Option+Space"
+    -- 한영 색상 🎨
+    borders = {
+        width = 5.0,
+        color = {
+            red = 0.5372549019607843, -- keep comment
+            green = 0.7058823529411765,
+            blue = 0.9803921568627451,
+            alpha = 0.9,
+        },
+        darkColor = {
+            red = 0.5372549019607843,
+            green = 0.7058823529411765,
+            blue = 0.9803921568627451,
+            alpha = 1.0,
+        },
+    },
+    other = {
+        red = 0.123,
+        shortcut = "Option+Space",
+    },
     """
     do {
         let unchangedEnglish = try updatingBorderColors(in: document, language: .english)
         assert(unchangedEnglish == document)
         let orange = try updatingBorderColors(in: document, language: .korean)
-        assert(orange.contains("red = 0.9607843137254902 # keep comment"))
+        assert(orange.contains("red = 0.9607843137254902, -- keep comment"))
         assert(orange.components(separatedBy: "blue = 0.4980392156862745").count == 3)
         assert(orange.contains("width = 5.0") && orange.contains("alpha = 0.9"))
         assert(orange.contains("red = 0.123") && orange.contains("shortcut = \"Option+Space\""))
@@ -692,7 +749,7 @@ if CommandLine.arguments.contains("--self-test") {
         let restoredEnglish = try updatingBorderColors(in: orange, language: .english)
         assert(restoredEnglish == document)
         do {
-            _ = try updatingBorderColors(in: "[borders.color]\nred = 0.5\n", language: .korean)
+            _ = try updatingBorderColors(in: "borders = {\n    color = {\n        red = 0.5,\n    },\n},", language: .korean)
             fatalError("Missing color fields must not be rewritten")
         } catch BorderColorUpdateError.missingComponent { }
     } catch { fatalError("Language-border checks failed: \(error)") }

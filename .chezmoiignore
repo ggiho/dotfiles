@@ -78,3 +78,6 @@ Library/Preferences/org.pqrs.Karabiner-Updater.plist
 # OmniWM settings and Swift sources are tracked; build outputs belong to each Mac.
 .config/omniwm/builds/**
 .config/omniwm/shortcut-helper
+# OmniWM refreshes its bundled widgets and type declarations for each installed build.
+.config/omniwm/shell/default/**
+.config/omniwm/shell/omniwm.d.luau

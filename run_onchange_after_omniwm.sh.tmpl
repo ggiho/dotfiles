@@ -8,7 +8,7 @@ set -euo pipefail
 
 [ "$(uname -s)" = Darwin ] || exit 0
 if [ ! -d /Applications/OmniWM.app ]; then
-  echo 'chezmoi: OmniWM is not installed; install the omniwm cask before activation.' >&2
+  echo 'chezmoi: OmniWM is not installed; install the omniwm@canary cask before activation.' >&2
   exit 0
 fi
 if ! command -v swiftc >/dev/null 2>&1; then
