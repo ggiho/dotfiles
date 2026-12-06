@@ -73,3 +73,6 @@ Library/Preferences/org.pqrs.Karabiner-Updater.plist
 .config/sketchybar/.omc/**
 .config/sketchybar/**/.omc/**
 .config/aerospace/.omc/**
+
+# Rex builds this macOS input-source helper locally from select-abc.c.
+.config/rex/bin/select-abc

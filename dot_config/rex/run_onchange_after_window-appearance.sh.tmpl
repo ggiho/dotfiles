@@ -1,0 +1,9 @@
+{{- if eq .chezmoi.os "darwin" -}}
+#!/bin/sh
+set -eu
+domain=com.superlogical.rex
+defaults write "$domain" rex.developer-mode-enabled -bool true
+defaults write "$domain" Workspace.experiments.isAdvancedAppearanceEnabled -bool true
+defaults write "$domain" Workspace.usesAdvancedCustomization -bool true
+defaults write "$domain" Workspace.windowTransparencyPercent -int 15
+{{ end -}}
