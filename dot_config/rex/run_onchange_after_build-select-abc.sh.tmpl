@@ -1,0 +1,12 @@
+{{- if eq .chezmoi.os "darwin" -}}
+#!/bin/sh
+# select-abc.c: {{ include "dot_config/rex/bin/select-abc.c" | sha256sum }}
+set -eu
+bin_dir="$HOME/.config/rex/bin"
+build=$(mktemp "$bin_dir/.select-abc.XXXXXX")
+trap 'rm -f "$build"' EXIT
+/usr/bin/clang -std=c11 -Wall -Wextra -O2 "$bin_dir/select-abc.c" \
+    -framework Carbon -framework CoreFoundation -o "$build"
+chmod 755 "$build"
+mv -f "$build" "$bin_dir/select-abc"
+{{ end -}}

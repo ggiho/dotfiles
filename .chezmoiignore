@@ -81,3 +81,6 @@ Library/Preferences/org.pqrs.Karabiner-Updater.plist
 # OmniWM refreshes its bundled widgets and type declarations for each installed build.
 .config/omniwm/shell/default/**
 .config/omniwm/shell/omniwm.d.luau
+
+# Rex builds this macOS input-source helper locally from select-abc.c.
+.config/rex/bin/select-abc
