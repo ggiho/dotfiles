@@ -6,7 +6,8 @@ import Foundation
 // Carbon hotkeys need no new Accessibility permission. Register only while OmniWM runs.
 // Horizontal keys retain one repeat owner across tmux/app boundaries; J/K pass through.
 let omniBundleID = "com.barut.OmniWM"
-let terminalBundleIDs: Set<String> = ["com.github.wez.wezterm"]
+let weztermBundleID = "com.github.wez.wezterm"
+let rexBundleID = "com.superlogical.rex"
 let signature: OSType = 0x4f574d48
 let cli = "/opt/homebrew/bin/omniwmctl"
 
@@ -35,8 +36,10 @@ enum Shortcut: UInt32, CaseIterable {
         return UInt32(optionKey) | (isWindowMove ? UInt32(cmdKey) : isResize ? UInt32(shiftKey) : 0)
     }
 
-    func shouldRegister(running: Bool, terminal: Bool) -> Bool {
-        running && !(isFocus && terminal && !isHorizontalFocus)
+    func shouldRegister(running: Bool, frontmostBundleID: String?) -> Bool {
+        guard running else { return false }
+        if isFocus && frontmostBundleID == rexBundleID { return false }
+        return !(isFocus && frontmostBundleID == weztermBundleID && !isHorizontalFocus)
     }
 
     func arguments(layout: String) -> [String]? {
@@ -514,9 +517,9 @@ final class ShortcutHelper {
     func refresh() {
         inputBorder.scheduleRefresh()
         let running = !NSRunningApplication.runningApplications(withBundleIdentifier: omniBundleID).isEmpty
-        let terminal = terminalBundleIDs.contains(NSWorkspace.shared.frontmostApplication?.bundleIdentifier ?? "")
+        let bundleID = NSWorkspace.shared.frontmostApplication?.bundleIdentifier
         for shortcut in Shortcut.allCases {
-            let wanted = shortcut.shouldRegister(running: running, terminal: terminal)
+            let wanted = shortcut.shouldRegister(running: running, frontmostBundleID: bundleID)
             if !wanted, let registration = registrations.removeValue(forKey: shortcut) {
                 released(shortcut)
                 UnregisterEventHotKey(registration)
@@ -534,7 +537,7 @@ final class ShortcutHelper {
         }
         let active = Set(registrations.keys)
         if active != reported {
-            print("Registered focus=\(active.filter(\.isFocus).count) resize=\(active.filter(\.isResize).count) windowMoves=\(active.filter(\.isWindowMove).count) joins=\(active.filter(\.isJoin).count) terminalPassthrough=\(terminal)")
+            print("Registered focus=\(active.filter(\.isFocus).count) resize=\(active.filter(\.isResize).count) windowMoves=\(active.filter(\.isWindowMove).count) joins=\(active.filter(\.isJoin).count) frontmost=\(bundleID ?? "unknown")")
             fflush(stdout)
             reported = active
         }
@@ -583,7 +586,7 @@ final class ShortcutHelper {
         // Preserve discrete presses; hold-repeat ticks never queue behind a running command.
         guard !isRepeat || commandsInFlight == 0 else { return }
         let frontmost = NSWorkspace.shared.frontmostApplication
-        let terminalPID = terminalBundleIDs.contains(frontmost?.bundleIdentifier ?? "") ? frontmost?.processIdentifier : nil
+        let terminalPID = frontmost?.bundleIdentifier == weztermBundleID ? frontmost?.processIdentifier : nil
         commandsInFlight += 1
         commands.async {
             execute(shortcut, terminalPID: terminalPID)
@@ -632,7 +635,7 @@ if CommandLine.arguments.contains("--self-test") {
     assert(Shortcut.moveRight.arguments(layout: "niri") == ["command", "move", "right"])
     assert(Shortcut.moveLeft.modifiers == UInt32(optionKey | cmdKey))
     assert(Shortcut.joinLeft.modifiers == UInt32(optionKey | cmdKey | shiftKey))
-    assert(Shortcut.joinRight.shouldRegister(running: true, terminal: true))
+    assert(Shortcut.joinRight.shouldRegister(running: true, frontmostBundleID: weztermBundleID))
     assert(!Shortcut.joinLeft.isResize && !Shortcut.joinLeft.repeats && Shortcut.moveLeft.repeats)
     func joinRow(_ id: String, _ column: Int, _ y: Double, focused: Bool = false, workspace: String = "ws") -> [String: Any] {
         ["id": id, "columnIndex": column, "frame": ["y": y], "isFocused": focused,
@@ -654,14 +657,17 @@ if CommandLine.arguments.contains("--self-test") {
     assert(Shortcut.wider.modifiers == UInt32(optionKey | shiftKey))
     assert(Shortcut.narrower.keyCode == UInt32(kVK_ANSI_H))
     assert(Shortcut.wider.keyCode == UInt32(kVK_ANSI_L))
-    for terminal in [false, true] {
-        assert(Shortcut.left.shouldRegister(running: true, terminal: terminal))
-        assert(Shortcut.right.shouldRegister(running: true, terminal: terminal))
-        assert(!Shortcut.left.shouldRegister(running: false, terminal: terminal))
-        assert(Shortcut.down.shouldRegister(running: true, terminal: terminal) == !terminal)
-        assert(Shortcut.wider.shouldRegister(running: true, terminal: terminal))
-        assert(Shortcut.moveLeft.shouldRegister(running: true, terminal: terminal))
-        assert(!Shortcut.moveRight.shouldRegister(running: false, terminal: terminal))
+    for bundleID in ["com.apple.finder", weztermBundleID] {
+        assert(Shortcut.left.shouldRegister(running: true, frontmostBundleID: bundleID))
+        assert(Shortcut.right.shouldRegister(running: true, frontmostBundleID: bundleID))
+        assert(!Shortcut.left.shouldRegister(running: false, frontmostBundleID: bundleID))
+        assert(Shortcut.down.shouldRegister(running: true, frontmostBundleID: bundleID) == (bundleID != weztermBundleID))
+        assert(Shortcut.wider.shouldRegister(running: true, frontmostBundleID: bundleID))
+        assert(Shortcut.moveLeft.shouldRegister(running: true, frontmostBundleID: bundleID))
+        assert(!Shortcut.moveRight.shouldRegister(running: false, frontmostBundleID: bundleID))
+    }
+    for shortcut in Shortcut.allCases {
+        assert(shortcut.shouldRegister(running: true, frontmostBundleID: rexBundleID) == !shortcut.isFocus)
     }
     let clients = Data("[{\"pid\":12,\"focused_pane_id\":7},{\"pid\":34,\"focused_pane_id\":8}]".utf8)
     assert(focusedWeztermPane(in: clients, pid: 34) == 8)
