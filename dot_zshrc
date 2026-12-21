@@ -1,42 +1,37 @@
-eval "$(/opt/homebrew/bin/brew shellenv)"
+typeset -U path fpath
+# Login shells already run brew shellenv in .zprofile. Other shells may start
+# with only the system PATH or without Homebrew's completion directory.
+if [[ -x /opt/homebrew/bin/brew && ( -z $HOMEBREW_PREFIX || :$PATH: != *:/opt/homebrew/bin:* ) ]]; then
+  eval "$(/opt/homebrew/bin/brew shellenv zsh)"
+fi
+_brew_prefix=${HOMEBREW_PREFIX:-/opt/homebrew}
+fpath=("$_brew_prefix/share/zsh/site-functions" "${fpath[@]}")
+export BUN_INSTALL="$HOME/.bun"
+# Prefer the local pgcli/mycli forks over Homebrew, including after a reload.
+path=("$HOME/.local/bin" "$BUN_INSTALL/bin" "$_brew_prefix/opt/mysql-client/bin" "${path[@]}")
+
 eval "$(zoxide init zsh)"
-# fzf keybindings: Ctrl-T (files) and Alt-E (dirs). Loaded before atuin so Ctrl-R stays
-# atuin's, and before fzf-tab below so Tab stays fzf-tab's. fzf's default Alt-C is not
-# used: kanata's x+c chord sends it, so give it back to zsh and move the dir picker to Alt-E.
-eval "$(fzf --zsh)"
+# Keep Atuin's Ctrl-R and avoid registering its suggestion strategy twice on sz.
+if (( ! $+functions[_atuin_preexec] )); then
+  eval "$(fzf --zsh)"
+  eval "$(atuin init zsh)"
+fi
+# Kanata's x+c chord sends Alt-C, so move directory search to Alt-E.
 bindkey -M emacs '\ee' fzf-cd-widget
 bindkey -M emacs '\ec' capitalize-word
-eval "$(atuin init zsh)"
-
-# --- user local executables ---
-if [ -d "$HOME/.local/bin" ]; then
-  case ":$PATH:" in
-    *":$HOME/.local/bin:"*) : ;;                 # already exists
-    *) export PATH="$HOME/.local/bin:$PATH" ;;   # prepend
-  esac
-fi
 
 # --- completions ---
-# Nothing called compinit before, so the ~37 completions already on fpath
-# (aws, kubectl, chezmoi, just, gh, docker, uv, ...) were never loaded, and the
-# _bun source below was a no-op because compdef did not exist.
-# brew shellenv appends the same site-functions dir three times; dedupe first.
-typeset -U fpath
 autoload -Uz compinit
-# -i skips insecure files instead of prompting on every shell: Docker.app ships
-# _docker-compose owned by jamfroot, which compaudit rejects and which cannot be
-# chowned because MDM manages it.
-# Rebuild the dump once a day; -C otherwise reuses it and skips the security
-# scan (8ms vs ~350ms). The glob must be assigned to an array -- inside [[ -n ]]
-# zsh does not expand it, so the widely-copied one-liner always takes the slow
-# branch.
-_zcompdump_stale=( $HOME/.zcompdump(N.mh+24) )
-if (( $#_zcompdump_stale )); then
-  compinit -i
-else
+# Audit missing or day-old caches. -i skips insecure completions managed by MDM.
+# A successful audit can reuse the dump without updating its timestamp.
+_zcompdump="${ZDOTDIR:-$HOME}/.zcompdump"
+_fresh_dump=( "$_zcompdump"(N.m-1) )
+if (( $#_fresh_dump )) && [[ -s "$_zcompdump" ]]; then
   compinit -C -i
+else
+  compinit -i && [[ -s "$_zcompdump" ]] && touch -c "$_zcompdump"
 fi
-unset _zcompdump_stale
+unset _zcompdump _fresh_dump
 
 # --- fzf look (catppuccin mocha, matching ~/.myclirc and the prompt) ---
 # Shared colour string; fzf-tab ignores FZF_DEFAULT_OPTS, so it is applied twice.
@@ -81,7 +76,7 @@ zstyle ':fzf-tab:*' fzf-flags --layout=reverse --info=inline-right --highlight-l
 # footer row is unaccounted for and the picker silently falls back to zsh's
 # plain listing. Verified: identical flags minus --footer render correctly.
 [[ -n $TMUX ]] && zstyle ':fzf-tab:*' fzf-command ftb-tmux-popup
-_fzf_tab=/opt/homebrew/opt/fzf-tab/share/fzf-tab/fzf-tab.zsh
+_fzf_tab=$_brew_prefix/opt/fzf-tab/share/fzf-tab/fzf-tab.zsh
 if [ -f "$_fzf_tab" ]; then
   source "$_fzf_tab"
 else
@@ -91,14 +86,14 @@ else
 fi
 unset _fzf_tab
 
-_zsh_hl=$(brew --prefix)/share/zsh-syntax-highlighting/zsh-syntax-highlighting.zsh
+_zsh_hl=$_brew_prefix/share/zsh-syntax-highlighting/zsh-syntax-highlighting.zsh
 [ -f "$_zsh_hl" ] && source "$_zsh_hl"
 unset _zsh_hl
 ZSH_AUTOSUGGEST_HIGHLIGHT_STYLE='fg=#8a8a8a'
 
-_zsh_as=$(brew --prefix)/share/zsh-autosuggestions/zsh-autosuggestions.zsh
+_zsh_as=$_brew_prefix/share/zsh-autosuggestions/zsh-autosuggestions.zsh
 [ -f "$_zsh_as" ] && source "$_zsh_as"
-unset _zsh_as
+unset _zsh_as _brew_prefix
 
 # Aliases
 [ -f "$HOME/.config/zsh/aliases.zsh" ] && source "$HOME/.config/zsh/aliases.zsh"
@@ -114,16 +109,8 @@ export STARSHIP_CONFIG="$HOME/.config/starship/starship.toml"
 export MYCLI_LLM_OFF=1
 eval "$(starship init zsh)"
 
-export PATH="/opt/homebrew/opt/mysql-client/bin:$PATH"
-
-# fastfetch
-
 # bun completions
 [ -s "$HOME/.bun/_bun" ] && source "$HOME/.bun/_bun"
-
-# bun
-export BUN_INSTALL="$HOME/.bun"
-export PATH="$BUN_INSTALL/bin:$PATH"
 
 autoload -Uz edit-command-line
 zle -N edit-command-line
@@ -133,13 +120,3 @@ bindkey '^O' edit-command-line
   # export VISUAL=nvim
 
 zstyle ':zle:edit-command-line' editor nvim
-
-# --- keep ~/.local/bin ahead of Homebrew ---
-# uv tool installs the local pgcli / mycli forks into ~/.local/bin. The block
-# near the top prepends it, but several later blocks prepend to PATH again, so
-# it ended up 23rd while /opt/homebrew/bin sat 3rd -- a `brew install pgcli`
-# from years ago was silently winning, and the fork's patches were absent.
-# Moving it to the front last is the fix; the alias that used to paper over this
-# is no longer load-bearing. ${path:#...} drops the old entry rather than
-# duplicating it.
-path=("$HOME/.local/bin" ${path:#$HOME/.local/bin})

@@ -24,7 +24,7 @@ typeset -gA __prompt_answers
 typeset -ga __prompt_queue
 typeset -g __buffer=""
 typeset -g __history=""
-typeset -g __atuin_cmd=""
+typeset -g __atuin_log=$(mktemp) __exec_rc=0 __atuin_fail=""
 typeset -g __fzf_queue_file=""
 typeset -g __vared_rc=0
 typeset -g __schema_query_file='' __schema_query_rc=0
@@ -41,7 +41,7 @@ cleanup() {
 }
 # reset_mocks calls cleanup before every case, so the hosts fixture (shared by all
 # cases) is removed only here, on exit.
-trap 'cleanup; rm -f "$TEST_HOSTS_FILE"' EXIT
+trap 'cleanup; rm -f "$TEST_HOSTS_FILE" "$__atuin_log"' EXIT
 
 reset_mocks() {
   cleanup
@@ -54,7 +54,9 @@ reset_mocks() {
   __prompt_queue=()
   __buffer=""
   __history=""
-  __atuin_cmd=""
+  : > "$__atuin_log"
+  __exec_rc=0
+  __atuin_fail=""
   __just_args=""
   __fzf_queue_file=$(mktemp)
   __fzf_input_file=$(mktemp)
@@ -139,7 +141,12 @@ print() {
 # to the user's actual history database.
 atuin() {
   if [[ "${1-}" == 'history' && "${2-}" == 'start' ]]; then
-    __atuin_cmd="${@[-1]}"
+    [[ "$__atuin_fail" != start ]] || return 1
+    builtin print -r -- "${@[-1]}" > "$__atuin_log"
+    builtin print -r -- fixture-id
+  elif [[ "$1 $2" == "history end" ]]; then
+    builtin print -r -- "$*" >> "$__atuin_log"
+    [[ "$__atuin_fail" != end ]] || return 1
   fi
   return 0
 }
@@ -199,6 +206,7 @@ fi
 # inspectable without dumping a database or creating a table for real.
 __j_exec() {
   __buffer="bash -c $1"
+  return "$__exec_rc"
 }
 
 # Capture cards in flow tests; exercise the real renderer separately below.
@@ -251,7 +259,7 @@ run_mysqlsh_dump_case() {
   # The body is what used to land in history; make sure it no longer does.
   assert_eq "${__history##*mysqlsh --host*}" "$__history" 'history entry is not the recipe body'
   # atuin gets the same line; print -s alone never reaches it.
-  assert_eq "$__atuin_cmd" "$__history" 'atuin receives the history entry'
+  assert_eq "$(head -n 1 "$__atuin_log")" "$__history" 'atuin receives the history entry'
 }
 
 run_ddb_copy_case() {
@@ -273,7 +281,7 @@ run_ddb_copy_case() {
   assert_contains "$__history" 'ddb-copy' 'ddb-copy history entry names the recipe'
   assert_contains "$__history" 'SRC_TABLE' 'ddb-copy history entry keeps source arg'
   assert_contains "$__history" 'NEW_TABLE' 'ddb-copy history entry keeps target arg'
-  assert_eq "$__atuin_cmd" "$__history" 'ddb-copy atuin receives the history entry'
+  assert_eq "$(head -n 1 "$__atuin_log")" "$__history" 'ddb-copy atuin receives the history entry'
 }
 
 # `alias j=just` is the documented convention, so arguments must reach just
@@ -292,7 +300,7 @@ run_passthrough_case() {
   assert_eq "${#__vared_prompts[@]}" '0' 'passthrough asks no parameter prompts'
   assert_eq "$__buffer" '' 'passthrough does not compose a bash -c body'
   assert_eq "$__history" '' 'passthrough writes no synthetic history entry'
-  assert_eq "$__atuin_cmd" '' 'passthrough writes nothing to atuin'
+  assert_eq "$(head -n 1 "$__atuin_log")" '' 'passthrough writes nothing to atuin'
   assert_eq "$(<"$__schema_query_file")" '' 'passthrough does not query schemas'
 }
 
@@ -323,7 +331,7 @@ run_confirm_accepted_case() {
   assert_contains "$__confirm_prompt" 'mysqlsh-load' 'confirm prompt names the recipe'
   assert_contains "$__buffer" 'bash -c ' 'accepted confirm runs the recipe'
   assert_contains "$__history" 'mysqlsh-load' 'accepted confirm records history'
-  assert_eq "$__atuin_cmd" "$__history" 'accepted confirm records to atuin'
+  assert_eq "$(head -n 1 "$__atuin_log")" "$__history" 'accepted confirm records to atuin'
   # Picking from the host list must yield the bare host, not the whole label.
   assert_contains "$__buffer" '--host="db-dev.example.internal"' 'host extracted from the picker label'
   assert_contains "$__buffer" '--user="devuser"' 'user taken from the picked host entry'
@@ -342,7 +350,7 @@ run_confirm_declined_case() {
   assert_eq "$rc" '1' 'declined confirm returns non-zero'
   assert_eq "$__buffer" '' 'declined confirm runs nothing'
   assert_eq "$__history" '' 'declined confirm records no history'
-  assert_eq "$__atuin_cmd" '' 'declined confirm writes nothing to atuin'
+  assert_eq "$(head -n 1 "$__atuin_log")" '' 'declined confirm writes nothing to atuin'
 }
 
 # A recipe with no [confirm] attribute must not be gated.
@@ -353,8 +361,27 @@ run_no_confirm_case() {
 
   j
 
+  assert_eq "$(tail -n 1 "$__atuin_log")" 'history end --exit 0 -- fixture-id' 'finish successful entry'
   assert_eq "$__confirm_prompt" '' 'unmarked recipe is not gated'
   assert_contains "$__buffer" 'bash -c ' 'unmarked recipe still runs'
+}
+
+run_history_cases() {
+  local failure rc
+  for failure in none start end; do
+    reset_mocks
+    __exec_rc=23
+    __atuin_fail="$failure"
+    queue_fzf 'mysqlsh-dump threads="4" outdir=""'
+    rc=0
+    j || rc=$?
+    assert_eq "$rc" 23 'preserve the recipe exit status'
+    if [[ "$failure" == start ]]; then
+      assert_eq "$(<"$__atuin_log")" "" 'no end after a failed start'
+    else
+      assert_eq "$(tail -n 1 "$__atuin_log")" 'history end --exit 23 -- fixture-id' 'finish the matching failed entry'
+    fi
+  done
 }
 
 run_pretty_prompt_cases() {
@@ -521,6 +548,7 @@ run_passthrough_quoting_case
 run_confirm_accepted_case
 run_confirm_declined_case
 run_no_confirm_case
+run_history_cases
 run_mysqlsh_dump_case
 run_ddb_copy_case
 run_pretty_prompt_cases

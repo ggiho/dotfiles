@@ -1,35 +1,21 @@
 #!/bin/bash
 # Adapted from github.com/Sin-cy/dotfiles (scripts/scripts/fzf_listoldfiles.sh); alias: nlof
 
-# Script to list recent files and open nvim using fzf
-# set to an alias nlof in .zshrc
-
 list_oldfiles() {
-    # Get the oldfiles list from Neovim
-    local oldfiles=($(nvim -u NONE --headless +'lua io.write(table.concat(vim.v.oldfiles, "\n") .. "\n")' +qa))
-    # Filter invalid paths or files not found
-    local valid_files=()
-    for file in "${oldfiles[@]}"; do
-        if [[ -f "$file" ]]; then
-            valid_files+=("$file")
-        fi
-    done
-    # Use fzf to select from valid files
-    local files=($(printf "%s\n" "${valid_files[@]}" | \
-        grep -v '\[.*' | \
-        fzf --multi \
-        --preview 'bat -n --color=always --line-range=:500 {} 2>/dev/null || echo "Error previewing file"' \
-        --height=70% \
-        --layout=default))
-
-    # Open selected files in Neovim
-    if [[ ${#files[@]} -gt 0 ]]; then
-        # make neovim recognize path of the file opened
-        local first_dir=$(dirname "${files[0]}")
-        cd "$first_dir" || { echo "Failed to cd to $first_dir"; return 1; }
-        nvim "${files[@]}"
-    fi
+    local file
+    local -a files=()
+    # Keep NUL delimiters through fzf, including multi-selection on macOS Bash 3.
+    while IFS= read -r -d '' file; do
+        files+=("$file")
+    done < <(
+        nvim -u NONE -n --headless \
+            +'lua for _,f in ipairs(vim.v.oldfiles) do if vim.fn.filereadable(f) == 1 then io.write(f, string.char(0)) end end' +qa! |
+        fzf --read0 --print0 --multi --height=70% --layout=default \
+            --preview 'bat -n --color=always --line-range=:500 -- {} 2>/dev/null || echo "Error previewing file"'
+    )
+    (( ${#files[@]} )) || return 0
+    cd -- "$(dirname -- "${files[0]}")" || return 1
+    nvim -- "${files[@]}"
 }
 
-# Call the function
 list_oldfiles "$@"
