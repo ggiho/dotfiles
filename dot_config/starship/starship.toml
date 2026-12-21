@@ -1,3 +1,5 @@
+add_newline = false
+
 format = """
 $directory\
 $git_branch\
@@ -9,6 +11,10 @@ $jobs\
 $cmd_duration\
 $line_break\
 $character"""
+
+[profiles]
+# A full-width first line can wrap and leave a stale directory on Rex pane resize.
+rex = '$directory$git_branch$python$custom$docker_context$jobs$cmd_duration$line_break$character'
 
 [fill]
 symbol = ' '
