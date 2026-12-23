@@ -279,6 +279,66 @@ enum InputLanguage: String {
     }
 }
 
+// Let the keyboard owner commit both ABC and Korean before the next keystroke.
+// A nonactivating Rex panel can own the keyboard while another app is frontmost.
+// Adapted from https://github.com/laishulu/macism/blob/v4.0.0/TSMUtils.swift
+private enum FocusedInput {
+    private typealias Focus = @convention(c) (UnsafeMutablePointer<ProcessSerialNumber>, UnsafeMutablePointer<DarwinBoolean>) -> OSStatus
+    private typealias PID = @convention(c) (UnsafePointer<ProcessSerialNumber>, UnsafeMutablePointer<pid_t>) -> OSStatus
+    private typealias Port = @convention(c) (CFAllocator?, CFString, pid_t) -> Unmanaged<CFMessagePort>?
+    private typealias Flatten = @convention(c) (TISInputSource, UnsafeMutablePointer<Unmanaged<AnyObject>?>) -> DarwinBoolean
+
+    // These APIs are private. A missing symbol leaves the public TIS path available.
+    private static func symbol<T>(_ name: String, _ type: T.Type) -> T? {
+        guard let address = dlsym(UnsafeMutableRawPointer(bitPattern: -2), name) else { return nil }
+        return unsafeBitCast(address, to: type)
+    }
+    private static let focus = symbol("CPSGetKeyFocusProcess", Focus.self)
+    private static let getPID = symbol("GetProcessPID", PID.self)
+    private static let port = symbol("CFMessagePortCreatePerProcessRemote", Port.self)
+    private static let flatten = symbol("_CreateFlattenedInputSource", Flatten.self)
+
+    private static func keyboardOwner() -> pid_t? {
+        var serial = ProcessSerialNumber()
+        var flag: DarwinBoolean = false
+        var pid: pid_t = 0
+        guard focus?(&serial, &flag) == noErr, getPID?(&serial, &pid) == noErr,
+              pid > 0, pid != getpid() else { return nil }
+        return pid
+    }
+
+    static func needsFallback(status: Int32, reply: Data?) -> Bool {
+        // A receive timeout means the request was delivered. Sending it again
+        // can interrupt composition while a newly opened app loads its IME.
+        if status == kCFMessagePortReceiveTimeout { return false }
+        guard status == kCFMessagePortSuccess else { return true }
+        guard let reply, !reply.isEmpty else { return false }
+        guard let result = try? PropertyListSerialization.propertyList(from: reply, format: nil)
+                as? [String: Any] else { return true }
+        guard let code = result["tsmInputModeReplyToServerErrorKey"] else { return false }
+        return code as? Int != 0
+    }
+
+    static func select(_ source: TISInputSource) -> Bool {
+        var flattened: Unmanaged<AnyObject>?
+        guard let pid = keyboardOwner(), let flatten, let port,
+              flatten(source, &flattened).boolValue, let value = flattened?.takeRetainedValue(),
+              let destination = port(nil, "com.apple.tsm.portname" as CFString, pid)?.takeRetainedValue(),
+              let payload = try? PropertyListSerialization.data(
+                fromPropertyList: ["tsmInputSourceSelectedInpSrcKey": value], format: .xml, options: 0)
+        else { return false }
+
+        // Bound both waits and keep this synchronous request out of the normal hotkey run loop.
+        var response: Unmanaged<CFData>?
+        let status = CFMessagePortSendRequest(destination, 7, payload as CFData, 0.05, 0.3,
+                                             "OmniWMInputReply" as CFString, &response)
+        let reply = response?.takeRetainedValue() as Data?
+        if !needsFallback(status: status, reply: reply) { return true }
+        // Don't apply the previous app's selection to a newly focused app.
+        return keyboardOwner() != pid
+    }
+}
+
 struct KeyboardInputSource {
     static let abc = "com.apple.keylayout.ABC"
     static let korean = "com.apple.inputmethod.Korean.2SetKorean"
@@ -309,6 +369,7 @@ struct KeyboardInputSource {
             fputs("Input source unavailable: \(id)\n", stderr)
             return
         }
+        if FocusedInput.select(source) { return }
         let status = TISSelectInputSource(source)
         if status != noErr { fputs("Could not select \(id): \(status)\n", stderr) }
     }
@@ -684,6 +745,16 @@ final class ShortcutHelper {
 
 if CommandLine.arguments.contains("--self-test") {
     assert(Shortcut(rawValue: inputHotKeyID) == nil)
+    func inputReply(_ status: Int) -> Data {
+        try! PropertyListSerialization.data(fromPropertyList: ["tsmInputModeReplyToServerErrorKey": status],
+                                            format: .binary, options: 0)
+    }
+    assert(!FocusedInput.needsFallback(status: kCFMessagePortSuccess, reply: nil))
+    assert(!FocusedInput.needsFallback(status: kCFMessagePortSuccess, reply: inputReply(0)))
+    assert(FocusedInput.needsFallback(status: kCFMessagePortSuccess, reply: inputReply(-1)))
+    assert(FocusedInput.needsFallback(status: kCFMessagePortSuccess, reply: Data([0xff])))
+    assert(FocusedInput.needsFallback(status: kCFMessagePortSendTimeout, reply: nil))
+    assert(!FocusedInput.needsFallback(status: kCFMessagePortReceiveTimeout, reply: nil))
     assert(KeyboardInputSource(id: KeyboardInputSource.abc, languages: ["en"]).toggleTarget == KeyboardInputSource.korean)
     assert(KeyboardInputSource(id: KeyboardInputSource.korean, languages: ["ko"]).toggleTarget == KeyboardInputSource.abc)
     let panel: [String: Any] = [kCGWindowOwnerPID as String: pid_t(42), kCGWindowLayer as String: 3,
@@ -895,3 +966,27 @@ if CommandLine.arguments.contains("--self-test") {
     helper.start()
     withExtendedLifetime(helper) { app.run() }
 }
+
+/* FocusedInput attribution
+MIT License
+
+Copyright (c) 2023 https://github.com/laishulu
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+*/
