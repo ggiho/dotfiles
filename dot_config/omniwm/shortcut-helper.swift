@@ -3,12 +3,13 @@ import Carbon
 import Darwin
 import Foundation
 
-// Carbon hotkeys need no new Accessibility permission. Register only while OmniWM runs.
+// Carbon hotkeys need no new Accessibility permission. Only window shortcuts depend on OmniWM.
 // Horizontal keys retain one repeat owner across tmux/app boundaries; J/K pass through.
 let omniBundleID = "com.barut.OmniWM"
 let weztermBundleID = "com.github.wez.wezterm"
 let rexBundleID = "com.superlogical.rex"
 let signature: OSType = 0x4f574d48
+let inputHotKeyID: UInt32 = 0 // Window shortcuts start at 1.
 let cli = "/opt/homebrew/bin/omniwmctl"
 
 enum Shortcut: UInt32, CaseIterable {
@@ -279,6 +280,9 @@ enum InputLanguage: String {
 }
 
 struct KeyboardInputSource {
+    static let abc = "com.apple.keylayout.ABC"
+    static let korean = "com.apple.inputmethod.Korean.2SetKorean"
+
     let id: String
     let languages: [String]
 
@@ -297,6 +301,19 @@ struct KeyboardInputSource {
         guard let source = TISCopyCurrentKeyboardInputSource()?.takeRetainedValue() else { return nil }
         return describe(source)
     }
+
+    static func select(_ id: String) {
+        let filter = [kTISPropertyInputSourceID as String: id] as CFDictionary
+        guard let sources = TISCreateInputSourceList(filter, false)?.takeRetainedValue() as? [TISInputSource],
+              let source = sources.first else {
+            fputs("Input source unavailable: \(id)\n", stderr)
+            return
+        }
+        let status = TISSelectInputSource(source)
+        if status != noErr { fputs("Could not select \(id): \(status)\n", stderr) }
+    }
+
+    var toggleTarget: String { id == Self.abc ? Self.korean : Self.abc }
 }
 
 enum BorderColorUpdateError: Error {
@@ -331,7 +348,60 @@ func updatingBorderColors(in document: String, language: InputLanguage) throws -
     return result
 }
 
+// Rex's Quick Terminal is a nonactivating panel. Its global Option-E binding
+// must stay in Rex, since showing the panel need not change the active app.
+final class QuickTerminalInput {
+    private var timer: DispatchSourceTimer?
+    private var pid: pid_t?
+    private var visible = false
+
+    static func isPanel(_ window: [String: Any], pid: pid_t) -> Bool {
+        guard window[kCGWindowOwnerPID as String] as? pid_t == pid,
+              window[kCGWindowLayer as String] as? Int == NSWindow.Level.floating.rawValue,
+              let bounds = window[kCGWindowBounds as String] as? [String: Double] else { return false }
+        // Exclude Rex's small floating controls.
+        return (bounds["Width"] ?? 0) >= 240 && (bounds["Height"] ?? 0) >= 120
+    }
+
+    private func isVisible() -> Bool? {
+        guard let pid, let windows = CGWindowListCopyWindowInfo(
+            [.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID
+        ) as? [[String: Any]] else { return nil }
+        return windows.contains { Self.isPanel($0, pid: pid) }
+    }
+
+    func update(source: KeyboardInputSource) {
+        let rex = NSRunningApplication.runningApplications(withBundleIdentifier: rexBundleID).first
+        let target = source.id == KeyboardInputSource.abc ? nil : rex?.processIdentifier
+        guard target != pid else { return }
+        timer?.cancel()
+        timer = nil
+        pid = target
+        guard target != nil else { return }
+        // Respect a manual switch to Korean inside an already open panel.
+        visible = isVisible() ?? true
+        let timer = DispatchSource.makeTimerSource(queue: .main)
+        timer.schedule(deadline: .now() + .milliseconds(16), repeating: .milliseconds(16),
+                       leeway: .milliseconds(2))
+        timer.setEventHandler { [weak self] in self?.checkPanel() }
+        self.timer = timer
+        timer.resume()
+    }
+
+    private func checkPanel() {
+        // Avoid enumerating windows while idle. No keyboard events are intercepted.
+        guard CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: .flagsChanged) < 0.2
+            || CGEventSource.flagsState(.combinedSessionState).contains(.maskAlternate)
+            || (visible && CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: .leftMouseDown) < 0.2)
+            else { return }
+        guard let shown = isVisible(), shown != visible else { return }
+        visible = shown
+        if shown { KeyboardInputSource.select(KeyboardInputSource.abc) }
+    }
+}
+
 final class InputBorderController {
+    private let quickTerminal = QuickTerminalInput()
     private var observers: [NSObjectProtocol] = []
     private var pending: DispatchWorkItem?
 
@@ -353,8 +423,10 @@ final class InputBorderController {
     }
 
     private func refresh() {
+        guard let source = KeyboardInputSource.current() else { return }
+        quickTerminal.update(source: source)
         guard !NSRunningApplication.runningApplications(withBundleIdentifier: omniBundleID).isEmpty,
-              let source = KeyboardInputSource.current(), let language = source.language else { return }
+              let language = source.language else { return }
         let configHome = ProcessInfo.processInfo.environment["XDG_CONFIG_HOME"]
         let root: URL
         if let configHome, configHome.hasPrefix("/") {
@@ -488,6 +560,8 @@ final class FullscreenBarRefreshController {
 }
 
 final class ShortcutHelper {
+    private var inputHotKey: EventHotKeyRef?
+    private var inputKeyDown = false
     private var registrations: [Shortcut: EventHotKeyRef] = [:]
     private let commands = DispatchQueue(label: "com.giho.omniwm-shortcuts.commands", qos: .userInteractive)
     private var observers: [NSObjectProtocol] = []
@@ -499,6 +573,11 @@ final class ShortcutHelper {
     private let fullscreenBar = FullscreenBarRefreshController()
 
     func start() {
+        // Kanata sends F19. Leave the system's F18 input shortcut available as a fallback.
+        let status = RegisterEventHotKey(UInt32(kVK_F19), 0,
+                                         EventHotKeyID(signature: signature, id: inputHotKeyID),
+                                         GetApplicationEventTarget(), 0, &inputHotKey)
+        if status != noErr { fputs("Could not register F19: \(status)\n", stderr) }
         print("Shortcut helper: individual-window Alt+Cmd+H/L routing active")
         fflush(stdout)
         inputBorder.start()
@@ -540,6 +619,14 @@ final class ShortcutHelper {
             print("Registered focus=\(active.filter(\.isFocus).count) resize=\(active.filter(\.isResize).count) windowMoves=\(active.filter(\.isWindowMove).count) joins=\(active.filter(\.isJoin).count) frontmost=\(bundleID ?? "unknown")")
             fflush(stdout)
             reported = active
+        }
+    }
+
+    func inputKey(pressed: Bool) {
+        guard inputKeyDown != pressed else { return }
+        inputKeyDown = pressed
+        if pressed, let source = KeyboardInputSource.current() {
+            KeyboardInputSource.select(source.toggleTarget)
         }
     }
 
@@ -596,6 +683,19 @@ final class ShortcutHelper {
 }
 
 if CommandLine.arguments.contains("--self-test") {
+    assert(Shortcut(rawValue: inputHotKeyID) == nil)
+    assert(KeyboardInputSource(id: KeyboardInputSource.abc, languages: ["en"]).toggleTarget == KeyboardInputSource.korean)
+    assert(KeyboardInputSource(id: KeyboardInputSource.korean, languages: ["ko"]).toggleTarget == KeyboardInputSource.abc)
+    let panel: [String: Any] = [kCGWindowOwnerPID as String: pid_t(42), kCGWindowLayer as String: 3,
+                                kCGWindowBounds as String: ["Width": 1056.0, "Height": 636.0]]
+    assert(QuickTerminalInput.isPanel(panel, pid: 42))
+    assert(!QuickTerminalInput.isPanel(panel, pid: 43))
+    var other = panel
+    other[kCGWindowLayer as String] = 0
+    assert(!QuickTerminalInput.isPanel(other, pid: 42))
+    other = panel
+    other[kCGWindowBounds as String] = ["Width": 84.0, "Height": 77.0]
+    assert(!QuickTerminalInput.isPanel(other, pid: 42))
     let regularDisplay: [String: Any] = ["Display Identifier": "display-a", "Current Space": ["type": 0]]
     let fullscreenDisplay: [String: Any] = ["Display Identifier": "display-a", "Current Space": ["type": 4]]
     assert(fullscreenDisplayIDs(in: [regularDisplay]) == [])
@@ -773,9 +873,14 @@ if CommandLine.arguments.contains("--self-test") {
         var id = EventHotKeyID()
         guard GetEventParameter(event, EventParamName(kEventParamDirectObject), EventParamType(typeEventHotKeyID),
                                 nil, MemoryLayout<EventHotKeyID>.size, nil, &id) == noErr,
-              id.signature == signature, let shortcut = Shortcut(rawValue: id.id)
+              id.signature == signature
         else { return OSStatus(eventNotHandledErr) }
         let helper = Unmanaged<ShortcutHelper>.fromOpaque(context).takeUnretainedValue()
+        if id.id == inputHotKeyID {
+            helper.inputKey(pressed: GetEventKind(event) == UInt32(kEventHotKeyPressed))
+            return noErr
+        }
+        guard let shortcut = Shortcut(rawValue: id.id) else { return OSStatus(eventNotHandledErr) }
         if GetEventKind(event) == UInt32(kEventHotKeyReleased) {
             helper.released(shortcut)
         } else {
