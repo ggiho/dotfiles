@@ -461,16 +461,95 @@ final class QuickTerminalInput {
     }
 }
 
+// Accessed only by the serial border writer. Reuse the open file across switches,
+// but recheck its identity because OmniWM and editors can replace it on save.
+final class BorderSettingsFile {
+    private var handle: FileHandle?
+
+    private func matches(_ file: URL) -> Bool {
+        var opened = stat()
+        var current = stat()
+        guard let handle, fstat(handle.fileDescriptor, &opened) == 0,
+            lstat(file.path, &current) == 0
+        else { return false }
+        return opened.st_dev == current.st_dev && opened.st_ino == current.st_ino
+            && current.st_nlink == 1 && current.st_mode & S_IFMT == S_IFREG
+    }
+
+    // Only overwrite digits. A short write must leave a valid settings document.
+    static func digitRange(from old: Data, to new: Data) -> Range<Int>? {
+        guard old.count == new.count,
+            let first = old.indices.first(where: { old[$0] != new[$0] }),
+            let last = old.indices.last(where: { old[$0] != new[$0] }),
+            last - first < 512
+        else { return nil }
+        for i in first...last where old[i] != new[i] {
+            guard (48...57).contains(old[i]), (48...57).contains(new[i]) else { return nil }
+        }
+        return first..<(last + 1)
+    }
+
+    private func read(_ file: URL) throws -> Data {
+        guard let handle else { return try Data(contentsOf: file) }
+        try handle.seek(toOffset: 0)
+        return try handle.readToEnd() ?? Data()
+    }
+
+    func update(_ file: URL, language: InputLanguage) throws -> Bool {
+        for _ in 0..<3 {
+            if !matches(file) {
+                handle = try? FileHandle(forUpdating: file)
+                if !matches(file) { handle = nil }
+            }
+            let data = try read(file)
+            let text = String(decoding: data, as: UTF8.self)
+            let updated = try updatingBorderColors(in: text, language: language)
+            guard updated != text else { return false }
+            let next = Data(updated.utf8)
+            if let handle, let range = Self.digitRange(from: data, to: next) {
+                guard try read(file) == data, matches(file) else { continue }
+                try handle.seek(toOffset: UInt64(range.lowerBound))
+                try handle.write(contentsOf: next[range])
+                if matches(file) { return true }
+                continue
+            }
+
+            // Preserve atomic replacement for changes to the document's layout.
+            let permissions = try FileManager.default.attributesOfItem(atPath: file.path)[.posixPermissions]
+            guard try Data(contentsOf: file) == data else { continue }
+            handle = nil
+            try next.write(to: file, options: .atomic)
+            if let permissions {
+                try FileManager.default.setAttributes([.posixPermissions: permissions], ofItemAtPath: file.path)
+            }
+            return true
+        }
+        throw BorderColorUpdateError.concurrentChange
+    }
+}
+
 final class InputBorderController {
+    private let settings = BorderSettingsFile()
     private let quickTerminal = QuickTerminalInput()
     private var observers: [NSObjectProtocol] = []
     private var pending: DispatchWorkItem?
+    private let writer = DispatchQueue(label: "com.giho.omniwm-input-border", qos: .userInitiated)
+    private var pendingWrite: DispatchWorkItem?
 
     func start() {
         for name in [kTISNotifySelectedKeyboardInputSourceChanged, kTISNotifyEnabledKeyboardInputSourcesChanged].compactMap({ $0 }) {
             observers.append(DistributedNotificationCenter.default().addObserver(
                 forName: Notification.Name(name as String), object: nil, queue: .main
-            ) { [weak self] _ in self?.scheduleRefresh() })
+            ) { [weak self] _ in self?.inputChanged() })
+        }
+        scheduleRefresh()
+    }
+
+    func inputChanged() {
+        // Read the actual selection on the next run-loop turn, even if F19's
+        // notification hasn't arrived. A failed switch must not predict a color.
+        DispatchQueue.main.async { [weak self] in
+            if let source = KeyboardInputSource.current() { self?.updateBorder(source) }
         }
         scheduleRefresh()
     }
@@ -485,9 +564,21 @@ final class InputBorderController {
 
     private func refresh() {
         guard let source = KeyboardInputSource.current() else { return }
+        updateBorder(source)
         quickTerminal.update(source: source)
-        guard !NSRunningApplication.runningApplications(withBundleIdentifier: omniBundleID).isEmpty,
-              let language = source.language else { return }
+    }
+
+    private func updateBorder(_ source: KeyboardInputSource) {
+        // Keep file I/O off the hotkey loop and serialize writes across rapid switches.
+        pendingWrite?.cancel()
+        guard let language = source.language else { return }
+        let work = DispatchWorkItem { [weak self] in self?.writeBorder(language, sourceID: source.id) }
+        pendingWrite = work
+        writer.async(execute: work)
+    }
+
+    private func writeBorder(_ language: InputLanguage, sourceID: String) {
+        guard !NSRunningApplication.runningApplications(withBundleIdentifier: omniBundleID).isEmpty else { return }
         let configHome = ProcessInfo.processInfo.environment["XDG_CONFIG_HOME"]
         let root: URL
         if let configHome, configHome.hasPrefix("/") {
@@ -497,20 +588,10 @@ final class InputBorderController {
         }
         let file = root.appendingPathComponent("omniwm/settings.luau").resolvingSymlinksInPath()
         do {
-            for _ in 0..<3 {
-                let data = try Data(contentsOf: file)
-                let text = String(decoding: data, as: UTF8.self)
-                let updated = try updatingBorderColors(in: text, language: language)
-                guard updated != text else { return }
-                let permissions = try FileManager.default.attributesOfItem(atPath: file.path)[.posixPermissions]
-                guard try Data(contentsOf: file) == data else { continue }
-                try Data(updated.utf8).write(to: file, options: .atomic)
-                if let permissions { try FileManager.default.setAttributes([.posixPermissions: permissions], ofItemAtPath: file.path) }
-                print("Input border: \(language.rawValue) \(source.id)")
+            if try settings.update(file, language: language) {
+                print("Input border: \(language.rawValue) \(sourceID)")
                 fflush(stdout)
-                return
             }
-            throw BorderColorUpdateError.concurrentChange
         } catch {
             fputs("Could not update input-language border: \(error)\n", stderr)
         }
@@ -688,6 +769,7 @@ final class ShortcutHelper {
         inputKeyDown = pressed
         if pressed, let source = KeyboardInputSource.current() {
             KeyboardInputSource.select(source.toggleTarget)
+            inputBorder.inputChanged()
         }
     }
 
@@ -925,6 +1007,24 @@ if CommandLine.arguments.contains("--self-test") {
         assert(unchangedKorean == orange)
         let restoredEnglish = try updatingBorderColors(in: orange, language: .english)
         assert(restoredEnglish == document)
+        let file = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: file) }
+        let settings = BorderSettingsFile()
+        try document.write(to: file, atomically: true, encoding: .utf8)
+        let original = try FileHandle(forReadingFrom: file)
+        defer { try? original.close() }
+        let changed = try settings.update(file, language: .korean)
+        let sameFile = try original.readToEnd()
+        assert(changed && sameFile == Data(orange.utf8))
+        let repeated = try settings.update(file, language: .korean)
+        assert(!repeated)
+        let edited = orange + "-- saved by editor\n"
+        try edited.write(to: file, atomically: true, encoding: .utf8)
+        _ = try settings.update(file, language: .english)
+        let saved = try String(contentsOf: file, encoding: .utf8)
+        assert(saved == document + "-- saved by editor\n")
+        assert(BorderSettingsFile.digitRange(from: Data("1.0".utf8), to: Data("0.25".utf8)) == nil)
+        assert(BorderSettingsFile.digitRange(from: Data("1.0".utf8), to: Data("1e2".utf8)) == nil)
         do {
             _ = try updatingBorderColors(in: "borders = {\n    color = {\n        red = 0.5,\n    },\n},", language: .korean)
             fatalError("Missing color fields must not be rewritten")
