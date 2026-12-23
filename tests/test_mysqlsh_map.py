@@ -205,6 +205,8 @@ class InteractiveTests(unittest.TestCase):
             result.fetch_all.return_value = [
                 [row[0], row[2], row[3], row[4], row[5]] for row in self.columns
             ]
+        elif "KEY_COLUMN_USAGE" in sql:
+            result.fetch_one.return_value = None
         elif "STATISTICS" in sql:
             result.fetch_all.return_value = [["PRIMARY", "id"]]
         elif "local_infile" in sql:
@@ -257,6 +259,26 @@ class InteractiveTests(unittest.TestCase):
         ui = self.ui(confirmations=False)
         self.run_plan(ui, dry_run=True)
         self.assertFalse(any("적재할까요" in message for message in ui.messages))
+
+    def test_clear_skips_duplicate_choice_but_requires_confirmation(self):
+        ui = self.ui(confirmations=False)
+        with (
+            contextlib.redirect_stdout(io.StringIO()),
+            self.assertRaises(mapper.Cancelled),
+        ):
+            mapper.interactive_plan(
+                self.root,
+                "",
+                "",
+                4,
+                "error",
+                False,
+                self.session,
+                ui,
+                clear_target=True,
+            )
+        self.assertNotIn("기존 행 처리", [message for message, _ in ui.calls])
+        self.assertTrue(any("TRUNCATE" in message for message in ui.messages))
 
     def test_skip_and_replace_are_explicitly_selected(self):
         self.nonempty = True

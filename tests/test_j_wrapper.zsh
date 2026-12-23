@@ -11,8 +11,12 @@ export JUSTFILE="$TEST_JUSTFILE"
 # and a fixture keeps the picker cases passing on machines without a hosts file.
 # Two entries with different users, and the cases pick the second, so "user comes
 # from the picked entry" cannot pass by falling back to the first entry's user.
+TEST_LOAD_DIR=$(mktemp -d)
+mkdir "$TEST_LOAD_DIR/테스트 dump"
+print -r -- '{}' > "$TEST_LOAD_DIR/테스트 dump/@.json"
 TEST_HOSTS_FILE=$(mktemp)
 print -r -- 'Example PROD:db-prod.example.internal:3306:produser' > "$TEST_HOSTS_FILE"
+print -r -- 'Test tunnel:db-local.invalid:13308:localuser' >> "$TEST_HOSTS_FILE"
 print -r -- 'Example DEV:db-dev.example.internal:3306:devuser' >> "$TEST_HOSTS_FILE"
 export MYSQL_HOSTS_FILE=$TEST_HOSTS_FILE
 
@@ -41,7 +45,7 @@ cleanup() {
 }
 # reset_mocks calls cleanup before every case, so the hosts fixture (shared by all
 # cases) is removed only here, on exit.
-trap 'cleanup; rm -f "$TEST_HOSTS_FILE" "$__atuin_log"' EXIT
+trap 'cleanup; rm -rf "$TEST_LOAD_DIR"; rm -f "$TEST_HOSTS_FILE" "$__atuin_log"' EXIT
 
 reset_mocks() {
   cleanup
@@ -104,6 +108,10 @@ fzf() {
     return 1
   fi
   [[ "$choice" == '__CANCEL__' ]] && return 130
+  if [[ "$choice" == '__QUERY_ONLY__' ]]; then
+    printf '%s\n' "$__fzf_query"
+    return 1
+  fi
   # Real fzf with --print-query emits the query line before the selection. The
   # host picker relies on that to tell "picked from the list" (two lines) from
   # "typed something not in the list" (one line); a single-line mock silently
@@ -219,19 +227,16 @@ __j_card() {
 
 # Answer the [confirm] prompt without a terminal.
 __j_confirm() {
+  if [[ "$1" == *mysqlsh-load* ]]; then
+    assert_contains "${(j:;:)__cards}" 'Dump|테스트 dump|Host|' 'dump is visible before approval' || return 1
+  fi
   __confirm_prompt="$1"
   [[ "$__confirm_answer" == 'y' ]]
 }
 
 run_mysqlsh_dump_case() {
   reset_mocks
-  # host/user/database/tables are no longer recipe parameters -- the recipe picks
-  # them itself with fzf -- so j only prompts for threads and outdir and never
-  # shows its own host picker.
   queue_fzf 'mysqlsh-dump threads="4" outdir=""'
-  __prompt_answers["threads (parallel threads (default: 4)) [4]: "]=''
-  __prompt_answers["outdir (output directory (default: dump_<scope>_<timestamp>)): "]=''
-
   j
 
   # --list emits `[group]` headers and blank separators once recipes are grouped;
@@ -239,13 +244,11 @@ run_mysqlsh_dump_case() {
   assert_eq "$(grep -c '^\[' "$__fzf_input_file")" '0' 'no group headers in the picker'
   assert_eq "$(grep -c '^[[:space:]]*$' "$__fzf_input_file")" '0' 'no blank lines in the picker'
   assert_contains "$(<"$__fzf_input_file")" 'mysqlsh-load' 'picker still lists grouped recipes'
-  assert_eq "${#__vared_prompts[@]}" '2' 'mysqlsh-dump prompt count'
-  assert_eq "${__vared_prompts[1]}" '  threads › ' 'mysqlsh-dump first prompt'
-  assert_eq "${__vared_prompts[2]}" '  outdir › ' 'mysqlsh-dump second prompt'
+  assert_eq "${#__vared_prompts[@]}" 0 'dump chooses the host before any settings'
   assert_contains "$__buffer" 'bash -c ' 'mysqlsh-dump bash wrapper'
   assert_contains "$__buffer" 'mysqlsh --host=' 'mysqlsh-dump recipe body'
-  assert_contains "$__buffer" '--threads=4' 'mysqlsh-dump threads default applied'
-  assert_contains "$__buffer" 'dump host>' 'mysqlsh-dump keeps its own host picker'
+  assert_contains "$__buffer" 'dump host' 'mysqlsh-dump keeps its own host picker'
+  assert_contains "$__history" 'J_PICKER=1' 'replay still asks for scope'
   # The output filter used to strip these two, which silently ran every recipe
   # without `set -e` and hid its progress messages.
   assert_contains "$__buffer" 'set -euo pipefail' 'set -e survives the output filter'
@@ -255,7 +258,6 @@ run_mysqlsh_dump_case() {
   assert_eq "$(printf '%s' "$__history" | wc -l | tr -d ' ')" '0' 'history entry is single-line'
   assert_contains "$__history" 'just --justfile ' 'history entry invokes just'
   assert_contains "$__history" 'mysqlsh-dump' 'history entry names the recipe'
-  assert_contains "$__history" ' 4 ' 'history entry keeps the threads arg'
   # The body is what used to land in history; make sure it no longer does.
   assert_eq "${__history##*mysqlsh --host*}" "$__history" 'history entry is not the recipe body'
   # atuin gets the same line; print -s alone never reaches it.
@@ -318,16 +320,21 @@ run_passthrough_quoting_case() {
 # These cases deliberately leave __prompt_answers empty: the vared mock returns
 # "" for any prompt, which j treats as "accept the default". That keeps them from
 # breaking every time a hint's wording changes.
-MYSQLSH_LOAD_SIG='mysqlsh-load host user port="3306" threads="4" target_schema="" on_exist="error" force_drop="false"'
+MYSQLSH_LOAD_SIG=$(command just --justfile "$TEST_JUSTFILE" --list --list-heading='' --list-prefix='' | grep '^mysqlsh-load ')
+MYSQLSH_MAP_SIG=$(command just --justfile "$TEST_JUSTFILE" --list --list-heading='' --list-prefix='' | grep '^mysqlsh-load-map ')
 PICKED_HOST='Example DEV  →  db-dev.example.internal'
 
 run_confirm_accepted_case() {
   reset_mocks
   __confirm_answer='y'
-  queue_fzf "$MYSQLSH_LOAD_SIG" "$PICKED_HOST" 1 error false
+  queue_fzf "$MYSQLSH_LOAD_SIG" "$PICKED_HOST" 1 error 1
 
   j
 
+  assert_eq "${#__vared_prompts[@]}" 0 'saved profiles need no text inputs'
+  assert_contains "$__history" "테스트 dump'" 'history preserves the selected dump'
+  assert_contains "$__buffer" '테스트 dump' 'selected directory reaches the recipe'
+  assert_contains "$__history" "3306 4 '' error false '' error false false false false" 'regular load bypasses mapping'
   assert_contains "$__confirm_prompt" 'mysqlsh-load' 'confirm prompt names the recipe'
   assert_contains "$__buffer" 'bash -c ' 'accepted confirm runs the recipe'
   assert_contains "$__history" 'mysqlsh-load' 'accepted confirm records history'
@@ -336,13 +343,13 @@ run_confirm_accepted_case() {
   assert_contains "$__buffer" '--host="db-dev.example.internal"' 'host extracted from the picker label'
   assert_contains "$__buffer" '--user="devuser"' 'user taken from the picked host entry'
   assert_eq "${__buffer##*Example DEV*}" "$__buffer" 'label text does not leak into the command'
-  assert_contains "${(j:;:)__cards}" '접속 대상|Example DEV|host|db-dev.example.internal|기본 계정|devuser' 'picked host has a connection card'
+  assert_contains "${(j:;:)__cards}" '접속 대상|Example DEV|연결|devuser@db-dev.example.internal:3306' 'picked host has a connection card'
 }
 
 run_confirm_declined_case() {
   reset_mocks
   __confirm_answer='n'
-  queue_fzf "$MYSQLSH_LOAD_SIG" "$PICKED_HOST" 1 error false
+  queue_fzf "$MYSQLSH_LOAD_SIG" "$PICKED_HOST" 1 error 1
 
   local rc=0
   set +e; j; rc=$?; set -e
@@ -372,7 +379,7 @@ run_history_cases() {
     reset_mocks
     __exec_rc=23
     __atuin_fail="$failure"
-    queue_fzf 'mysqlsh-dump threads="4" outdir=""'
+    queue_fzf 'mysql-sessions min_sec="0"'
     rc=0
     j || rc=$?
     assert_eq "$rc" 23 'preserve the recipe exit status'
@@ -445,7 +452,7 @@ run_card_renderer_case() {
 
 run_target_schema_picker_cases() {
   reset_mocks
-  queue_fzf "$MYSQLSH_LOAD_SIG" "$PICKED_HOST" 3 error false
+  queue_fzf "$MYSQLSH_LOAD_SIG" "$PICKED_HOST" 1 edit ignore 3
   __prompt_queue=(customuser 13306 2)
   j
   assert_contains "$(<"$__schema_query_file")" '--host=db-dev.example.internal' 'schema picker uses chosen host'
@@ -453,18 +460,31 @@ run_target_schema_picker_cases() {
   assert_contains "$(<"$__schema_query_file")" '--user=customuser' 'schema picker uses entered user'
   assert_contains "$(<"$__schema_query_file")" 'SELECT SCHEMA_NAME' 'schema query is read-only'
   assert_eq "${$(<"$__schema_query_file")##*fixture-password*}" "$(<"$__schema_query_file")" 'password is not in argv'
+  assert_contains "$__history" '13306 2 analytics ignore' 'edited settings and ignore policy reach replay'
   assert_contains "$__history" ' analytics ' 'selected schema reaches recipe'
   assert_contains "$(<"$__fzf_input_file")" 'reporting warehouse' 'schema names preserve spaces'
   assert_eq "${(j:|:)__vared_prompts##*target_schema*}" "${(j:|:)__vared_prompts}" 'schema is selected rather than typed'
 
   reset_mocks
-  queue_fzf "$MYSQLSH_LOAD_SIG" "$PICKED_HOST" 2 error false
-  __prompt_queue=(devuser 3306 4 manual_schema)
+  __fzf_query='custom.invalid'
+  queue_fzf "$MYSQLSH_LOAD_SIG" '__QUERY_ONLY__' 1 error 1
+  j
+  assert_contains "$__history" 'custom.invalid produser 3306 4' 'typed host without a match remains available'
+
+  reset_mocks
+  queue_fzf "$MYSQLSH_LOAD_SIG" '__CANCEL__'
+  if j; then return 1; fi
+  assert_eq "$__history" '' 'host cancellation writes no history'
+  assert_eq "${#__vared_prompts[@]}" 0 'host cancellation does not fall through to manual entry'
+
+  reset_mocks
+  queue_fzf "$MYSQLSH_LOAD_SIG" "$PICKED_HOST" 1 error 2
+  __prompt_queue=(manual_schema)
   j
   assert_contains "$__history" ' manual_schema ' 'manual schema entry remains available'
 
   reset_mocks
-  queue_fzf "$MYSQLSH_LOAD_SIG" "$PICKED_HOST" '__CANCEL__'
+  queue_fzf "$MYSQLSH_LOAD_SIG" "$PICKED_HOST" 1 error '__CANCEL__'
   local rc=0
   set +e; j; rc=$?; set -e
   assert_eq "$rc" 1 'schema picker cancellation aborts'
@@ -473,14 +493,14 @@ run_target_schema_picker_cases() {
 
   reset_mocks
   __schema_query_rc=1
-  queue_fzf "$MYSQLSH_LOAD_SIG" "$PICKED_HOST" 2 error false
-  __prompt_queue=(devuser 3306 4 manual_schema)
+  queue_fzf "$MYSQLSH_LOAD_SIG" "$PICKED_HOST" 1 error 2
+  __prompt_queue=(manual_schema)
   j
   assert_contains "$__history" ' manual_schema ' 'query failure still permits explicit manual input'
   assert_contains "${(j:;:)__cards}" '목록 조회 실패' 'query failure is visible'
 
   reset_mocks
-  queue_fzf 'mysqlsh-load-map host user port="3306" threads="4" target_schema="" mapping="" duplicates="error" dry_run="false"' "$PICKED_HOST" 4 1 error false
+  queue_fzf "$MYSQLSH_MAP_SIG" "$PICKED_HOST" 1 4 1 false false
   j
   assert_contains "$__history" "'reporting warehouse'" 'map recipe keeps schema as one argument'
 }
@@ -489,14 +509,18 @@ run_mapping_picker_cases() {
   local root mapping_file
   root=$(mktemp -d)
   root=$(cd "$root" && pwd -P)
+  mkdir "$root/테스트 dump"
+  print -r -- '{}' > "$root/테스트 dump/@.json"
   mapping_file="$root/saved mapping.json"
   print -r -- '{"tables":{"source.people":{"target_table":"members"}}}' > "$mapping_file"
   (
     cd "$root"
     reset_mocks
-    queue_fzf 'mysqlsh-load-map host user port="3306" threads="4" target_schema="" mapping="" duplicates="error" dry_run="false"' "$PICKED_HOST" 3 3 error false
+    queue_fzf "$MYSQLSH_MAP_SIG" "$PICKED_HOST" 1 3 3 false false
     j
     assert_contains "$__history" "'${mapping_file}'" 'mapping picker preserves file path with spaces'
+    assert_eq "$__confirm_prompt" '' 'the mapper confirms after table selection'
+    assert_contains "$__history" "false false false " 'map replay keeps the selected dump'
     assert_contains "$(<"$__fzf_input_file")" 'saved mapping.json' 'mapping file is offered'
     assert_eq "${(j:|:)__vared_prompts##*mapping*}" "${(j:|:)__vared_prompts}" 'mapping file does not require typing'
 
@@ -519,23 +543,56 @@ run_mapping_picker_cases() {
     assert_eq "$rc" 1 'mapping picker cancellation aborts'
     assert_eq "$__buffer" '' 'mapping cancellation runs nothing'
 
-    local load_sig='mysqlsh-load host user port="3306" threads="4" target_schema="" on_exist="error" force_drop="false" mapping="" duplicates="error" dry_run="false" interactive="false"'
     reset_mocks
-    queue_fzf "$load_sig" "$PICKED_HOST" 3 ignore false 3 replace false false
-    j
-    assert_contains "$__history" ' ignore false ' 'mapping permits the user chosen ignore policy'
-    assert_contains "$__history" ' replace false false' 'row replacement is preserved'
-    assert_contains "${(j:;:)__cards}" '행 중복 처리|replace' 'mapping summary shows the effective row policy'
+    queue_fzf "$MYSQLSH_LOAD_SIG" "$PICKED_HOST" '__CANCEL__'
+    if j; then return 1; fi
+    assert_eq "$__confirm_prompt" '' 'cancel dump before approval'
+    assert_eq "$__history$__buffer" '' 'cancel dump before execution or history'
+    assert_eq "$(<"$__schema_query_file")" '' 'cancel dump before database lookup'
 
-    local ddl_policy force_value
-    for ddl_policy force_value in drop false error true; do
+    reset_mocks
+    queue_fzf "$MYSQLSH_LOAD_SIG" "$PICKED_HOST" manual error 3
+    __prompt_queue=("$root/테스트 dump")
+    j
+    assert_contains "$__history" "$root/테스트 dump" 'manual path is preserved'
+
+    reset_mocks
+    queue_fzf "$MYSQLSH_LOAD_SIG" "$PICKED_HOST" 1 map 3 3 replace false
+    j
+    assert_contains "$__history" "analytics error false '${mapping_file}' replace false false false false" 'mapped replacement keeps DDL'
+    assert_contains "${(j:;:)__cards}" 'Duplicates|replace' 'mapping summary shows the effective row policy'
+
+    reset_mocks
+    queue_fzf "$MYSQLSH_LOAD_SIG" "$PICKED_HOST" 1 map 3 1 false true
+    j
+    assert_contains "$__history" "analytics error false '' error true true false false" 'new mapping asks duplicates later'
+
+    reset_mocks
+    queue_fzf "$MYSQLSH_LOAD_SIG" "$PICKED_HOST" 1 map 3 3 clear true
+    j
+    assert_contains "$__history" "analytics error false '${mapping_file}' error true false true false" 'only clear mapped targets'
+
+    reset_mocks
+    queue_fzf "$MYSQLSH_LOAD_SIG" "$PICKED_HOST" 1 clear 3 true
+    j
+    assert_contains "$__history" "analytics error false '' error true false true false" 'clear all uses matching tables and dry run'
+
+    reset_mocks
+    queue_fzf "$MYSQLSH_LOAD_SIG" "$PICKED_HOST" 1 drop 3
+    j
+    assert_contains "$__history" "analytics drop false '' error false false false false" 'drop never enters mapping'
+
+    assert_eq "$(<"$__fzf_queue_file")" '' 'normal drop requires no force option'
+    print -r -- '{"options":{"ddlOnly":true}}' > "$root/테스트 dump/@.json"
+    local mode
+    for mode in map clear drop; do
       reset_mocks
-      queue_fzf "$load_sig" "$PICKED_HOST" 3 "$ddl_policy" "$force_value" 3 replace false false
+      queue_fzf "$MYSQLSH_LOAD_SIG" "$PICKED_HOST" 1 "$mode" 3 '__CANCEL__'
       set +e; j; rc=$?; set -e
-      assert_eq "$rc" 1 'incompatible mapping DDL options are refused before running'
-      assert_eq "$__confirm_prompt" '' 'invalid mapping is not offered for approval'
-      assert_eq "$__history" '' 'invalid mapping writes no runnable history'
-      assert_eq "$__buffer" '' 'invalid mapping executes nothing'
+      assert_eq "$rc" 1 'cancelled load exits'
+      assert_eq "$__confirm_prompt" '' 'no confirmation after cancellation'
+      assert_eq "$__history" '' 'no history after cancellation'
+      assert_eq "$__buffer" '' 'no execution after cancellation'
     done
   )
   local rc=$?
@@ -543,8 +600,53 @@ run_mapping_picker_cases() {
   return "$rc"
 }
 
+run_interactive_flows() {
+  local host_row='Test tunnel  →  db-local.invalid' name sig rc
+  print -r -- 'UPDATE t SET x=1;' > '한글 file.sql'
+  reset_mocks
+  queue_fzf 'mysql-import-users target_host target_user input_sql="" port="3306"' "$host_row" 1
+  j
+  assert_contains "$__history" 'db-local.invalid localuser' 'import uses the profile'
+  assert_contains "$__history" "한글 file.sql' 13308" 'import selects the file and retains tunnel port'
+  assert_eq "$__confirm_prompt" '' 'no generic approval before the file-specific one'
+
+  reset_mocks
+  queue_fzf 'mysql-dump-users source_host source_user raw_sql="users_raw.sql" sanitized_sql="users_sanitized.sql" port="3306"' "$host_row"
+  j
+  assert_contains "$__history" 'users_sanitized.sql 13308' 'dump retains tunnel port'
+  assert_eq "${#__vared_prompts[@]}" 0 'dump uses the profile without asking defaults'
+
+  reset_mocks
+  queue_fzf 'mysql-run-file file target="" mode="dry" batch="1000" from="1"' "$host_row" 1 edit dry
+  __prompt_queue=(20 7)
+  j
+  assert_contains "$__history" "'Test tunnel' dry 20 7" 'run file uses the selected profile and settings'
+
+  reset_mocks
+  queue_fzf 'mysql-run-file file target="" mode="dry" batch="1000" from="1"' "$host_row" '__CANCEL__'
+  if j; then return 1; fi
+  assert_eq "$__history$__buffer" '' 'file cancellation stops before execution'
+
+  # The private prod.just supplies the no-argument purge shortcut on this Mac.
+  local JUSTFILE="$TEST_JUSTFILE"
+  printf 'purge:\n    @true\n' > "$TEST_LOAD_DIR/purge.just"
+  for name in ddb-add-gsi ddb-create ddb-query ddb-list ddb-describe ddb-count pt-osc mysqlsh-dump-ddl purge; do
+    reset_mocks
+    if [[ "$name" == purge ]]; then JUSTFILE="$TEST_LOAD_DIR/purge.just"; fi
+    sig=$(command just --justfile "$JUSTFILE" --list --list-heading='' --list-prefix='' | awk -v n="$name" '$1==n {print}')
+    queue_fzf "$sig"
+    __exec_rc=130
+    rc=0
+    j || rc=$?
+    assert_eq "$rc" 130 "$name cancellation propagates"
+    assert_eq "${#__vared_prompts[@]}" 0 "$name does not ask premature questions"
+    assert_eq "$__history$(<"$__atuin_log")" '' "$name cancellation is not recorded"
+  done
+}
+
 run_passthrough_case
 run_passthrough_quoting_case
+cd "$TEST_LOAD_DIR"
 run_confirm_accepted_case
 run_confirm_declined_case
 run_no_confirm_case
@@ -556,5 +658,6 @@ run_prompt_cancel_cases
 run_card_renderer_case
 run_target_schema_picker_cases
 run_mapping_picker_cases
+run_interactive_flows
 
 builtin print -- 'test_j_wrapper: ok'

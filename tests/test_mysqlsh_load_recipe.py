@@ -33,6 +33,8 @@ class LoadRecipeTests(unittest.TestCase):
             """import json, os, sys
 rows = sys.stdin.read().splitlines()
 prompt = next((arg for arg in sys.argv if arg.startswith('--prompt=')), '')
+if os.environ.get('NO_PICKERS'):
+    sys.exit(130)
 if 'load mapping>' in prompt:
     with open(os.environ['CAPTURE'] + '.fzf', 'a') as f:
         f.write(json.dumps(rows) + '\\n')
@@ -80,6 +82,8 @@ sys.exit(int(os.environ.get('MYSQLSH_EXIT', '0')))
             "dry_run": "false",
             "interactive": "false",
             "clear_target": "false",
+            "pick_mapping": "true",
+            "indir": "",
             "MYSQLSH_LOAD_PY": str(ROOT / "lib/mysqlsh_load.py"),
         }
         params.update(overrides)
@@ -124,6 +128,56 @@ sys.exit(int(os.environ.get('MYSQLSH_EXIT', '0')))
         self.assertNotIn("--dropExistingObjects=true", args)
         self.assertNotIn("--ignoreExistingObjects=true", args)
         self.assertNotIn("test-password", " ".join(args))
+
+    def test_confirmed_directory_is_used_without_reopening_pickers(self):
+        selected = self.work / "덤프 '$(touch unexpected)'"
+        self.dump.rename(selected)
+        self.env["NO_PICKERS"] = "1"
+        result = self.run_recipe(indir=str(selected), pick_mapping="false")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn(str(selected), self.calls()[0])
+        self.assertFalse((self.work / "unexpected").exists())
+
+    def test_missing_confirmed_dump_does_not_fall_back_to_another(self):
+        self.env["NO_PICKERS"] = "1"
+        result = self.run_recipe(indir=str(self.bin), pick_mapping="false")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(self.calls(), [])
+
+    def test_confirmed_ddl_only_with_quote_still_rejects_drop(self):
+        selected = self.work / "user's dump"
+        self.dump.rename(selected)
+        (selected / "@.json").write_text('{"options":{"ddlOnly":true}}')
+        result = self.run_recipe(
+            indir=str(selected), pick_mapping="false", on_exist="drop"
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(self.calls(), [])
+
+    def test_preselected_load_does_not_reopen_mapping_picker(self):
+        self.env["CANCEL_MAPPING"] = "1"
+        for opts in (
+            {"on_exist": "drop"},
+            {"clear_target": "true"},
+            {"interactive": "true"},
+        ):
+            with self.subTest(opts=opts):
+                result = self.run_recipe(pick_mapping="false", **opts)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertFalse(Path(str(self.capture) + ".fzf").exists())
+                args = self.calls()[-1]
+                if "on_exist" in opts:
+                    self.assertIn("--dropExistingObjects=true", args)
+                else:
+                    self.assertIn("--py", args)
+                    self.assertEqual(args[-1], "true")
+
+    def test_preselection_preserves_drop_guards(self):
+        for opts in ({"interactive": "true"}, {"clear_target": "true"}):
+            result = self.run_recipe(pick_mapping="false", on_exist="drop", **opts)
+            self.assertNotEqual(result.returncode, 0)
+        self.assertNotEqual(self.run_recipe(pick_mapping="bad").returncode, 0)
+        self.assertEqual(self.calls(), [])
 
     def test_schema_and_ignore(self):
         result = self.run_recipe(target_schema="destination", on_exist="ignore")

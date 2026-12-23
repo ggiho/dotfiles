@@ -124,7 +124,7 @@ search_path_filter = False
 # environment variable is not set, then LESS='-SRXF' will be automatically set.
 # sql-viewer: small results print directly; large results open a cell grid.
 # Requires table_format = ascii_escaped to preserve record boundaries.
-# hjkl move, v copy cell, y copy row, / search, s sort, ? help, q quit.
+# hjkl move, y/v copy cell, Y copy row, / search, s sort, ? help, q quit.
 # Unsupported output falls back to the existing less wrapper.
 # The pspg and less wrappers remain available beside this wrapper.
 pager = /bin/sh -c 'exec "$HOME/.local/libexec/sql-pager/viewer"'

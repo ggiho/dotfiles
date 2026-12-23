@@ -46,7 +46,14 @@ import os,sys
 args=[arg.replace('https://github.com/ggiho/', os.environ['TEST_REMOTES']+'/').removesuffix('.git') if arg.startswith('https://github.com/ggiho/') else arg for arg in sys.argv[1:]]
 os.execv(os.environ['TEST_GIT'], [os.environ['TEST_GIT']]+args)
 ''')
-            (shims / 'uv').write_text('#!/bin/sh\nprintf "%s\\n" "$*" >> "$TEST_UV_LOG"\n')
+            uv_stub = """#!/bin/sh
+if [ "$*" = "tool dir --bin" ]; then
+    dirname "$0"
+    exit 0
+fi
+printf '%s\\n' "$*" >> "$TEST_UV_LOG"
+"""
+            (shims / 'uv').write_text(uv_stub)
             for p in shims.iterdir():
                 p.chmod(0o755)
             startup_log = root / 'startup.log'
@@ -73,7 +80,7 @@ os.execv(os.environ['TEST_GIT'], [os.environ['TEST_GIT']]+args)
             self.assertEqual(failed.returncode, 0, failed.stderr)
             self.assertEqual(failed.stdout.count('editable installation failed'), 2)
             self.assertFalse(startup_log.exists())
-            (shims / 'uv').write_text('#!/bin/sh\nprintf "%s\\n" "$*" >> "$TEST_UV_LOG"\n')
+            (shims / 'uv').write_text(uv_stub)
             # A developer's tracked edits and branch choice must survive updates.
             (clients[1][0] / 'client.txt').write_text('local edits')
             subprocess.run([git, '-C', str(clients[0][0]), 'checkout', '-b', 'local-work'], check=True, capture_output=True)

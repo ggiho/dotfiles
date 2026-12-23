@@ -2,7 +2,7 @@
 #   j               레시피 고르기 (fzf)
 #   j purge         SQL 실행 : 환경 → 파일 → 표/문장 → 모드 를 차례로 고른다
 #     실행기 형식 파일 ("[0] 척추" 절) → pii-runner/purge-spine.sh 로 표 단위 (PK 하한으로 끊어 지움 · 원장 · 배치마다 진행률)
-#     그 밖의 파일                    → ~/.config/just/sqlstmt.py 로 문장 단위 (UPDATE · DELETE · INSERT, 한 트랜잭션 · 끝에 COMMIT/ROLLBACK)
+#     그 밖의 파일                    → ~/.config/just/sqlstmt.py 로 문장 단위 (한 트랜잭션 또는 배치별 COMMIT)
 #   j chunk "DELETE …" [env mode batch sleep lockwait]   쿼리를 인자로 받아 쪼개 지운다 (아래 chunk 레시피)
 #   인자로 건너뛰기 :
 #     just -f ~/.config/justfile/purge.just purge prod purge-v2/batch1.sql SCHEMA.TABLE dry 300000
@@ -15,7 +15,7 @@
 #   JUST_PURGE_OPS_DIR          operations 폴더 (기본 : ~/20_Work/*/operations 중 첫 번째)
 #   JUST_PURGE_USER             DB 계정 (기본 : 로그인 이름)
 
-ops    := env("JUST_PURGE_OPS_DIR", `for d in "$HOME"/20_Work/*/operations; do [ -d "$d" ] && { echo "$d"; break; }; done`)
+ops    := env("JUST_PURGE_OPS_DIR", `for d in "$HOME"/20_Work/*/operations; do [ -d "$d" ] && { echo "$d"; break; }; done; :`)
 runner := ops / "pii-runner"
 stmt   := env("HOME") / ".config/just/sqlstmt.py"
 prog   := env("HOME") / ".config/just/progress.py"
@@ -105,14 +105,14 @@ purge env="" file="" pick="" mode="" batch="":
               export PURGE_HOST="$th" PURGE_PORT="${tp:-3306}" PURGE_USER="${tu:-$DEFAULT_USER}" ;;
       *) die "환경은 prod | reader | test:HOST[:PORT[:USER]] | none" ;;
     esac
-    if [[ "$ENV_" != none ]]; then
-      PURGE_PASS=$(security find-generic-password -s mysql-db-connect -a "$PURGE_USER" -w) || die "키체인에 $PURGE_USER 비밀번호가 없다"
+    load_password() {
+      PURGE_PASS=$(security find-generic-password -s mysql-db-connect -a "$PURGE_USER" -w) || die "키체인에 $PURGE_USER 비밀번호가 없습니다."
       export PURGE_PASS
-    fi
+    }
 
     # ── 2. 파일 — operations 아래 .sql 전부, 최근에 고친 것부터 ([실행기] [문장] [읽기] [DDL] [루틴]) ──
     if [[ -z "$FILE" ]]; then
-      FILE=$(python3 "$STMT" scan "$OPS" | awk -F'\t' '{printf "%s\t%s  [%s] %s  (쓰기 %s)\n",$1,$4,$2,$1,$3}' \
+      FILE=$(python3 "$STMT" scan "$OPS" | awk -F'\t' -v env="$ENV_" 'env=="reader" && $2 ~ /실행기/ {next} {printf "%s\t%s  [%s] %s  (쓰기 %s)\n",$1,$4,$2,$1,$3}' \
              | pick "파일" --delimiter=$'\t' --with-nth=2 --preview "grep -nE '^-- [0-9]+\\. |^ *(UPDATE|DELETE|INSERT)' $OPS/{1} | cut -c1-150" | cut -f1)
     fi
     [[ "$FILE" == /* ]] || FILE="$OPS/$FILE"
@@ -136,10 +136,11 @@ purge env="" file="" pick="" mode="" batch="":
       PLAN=$(PURGE_HOST= PURGE_USER= PURGE_PASS= ./purge-spine.sh --plan) || die "실행기가 파일을 읽지 못했다"
       N=$(grep -c . <<<"$PLAN")
       if [[ -z "$SEL" ]]; then
-        SEL=$( { printf 'all\t★ 파일 전체 (%s단계, 파일 순서대로)\n' "$N"; awk -F'\t' '{printf "%s\t%2s. %s  (%s)\n",$2,$1,$2,$3}' <<<"$PLAN"; } \
-               | pick "표 (Tab 여러 개)" --multi --delimiter=$'\t' --with-nth=2 | cut -f1 | paste -sd, -)
+        SEL=$( { awk -F'\t' '{printf "%s\t%2s. %s  (%s)\n",$2,$1,$2,$3}' <<<"$PLAN"; printf 'all\t파일 전체 (%s단계, 파일 순서대로)\n' "$N"; } \
+               | pick "Table (Tab 다중 선택)" --multi --delimiter=$'\t' --with-nth=2 | cut -f1 | paste -sd, -)
       fi
-      if [[ ",$SEL," == *",all,"* ]]; then STEPS="$PLAN"
+      [[ ",$SEL," != *",all,"* || "$SEL" == all ]] || die "전체와 개별 항목은 함께 선택할 수 없습니다."
+      if [[ "$SEL" == all ]]; then STEPS="$PLAN"
       else
         STEPS=$(awk -F'\t' -v want=",$SEL," 'index(want, "," $2 ",") > 0' <<<"$PLAN")   # 고른 순서와 상관없이 파일 순서
         for t in ${SEL//,/ }; do awk -F'\t' -v t="$t" '$2 == t {f=1} END {exit !f}' <<<"$PLAN" || die "파일에 없는 표 : $t"; done
@@ -151,6 +152,7 @@ purge env="" file="" pick="" mode="" batch="":
                     | pick "모드" --delimiter=$'\t' --with-nth=2 | cut -f1); fi
       fi
       [[ "$ENV_" == none && "$MODE" != list ]] && die "접속 없음은 list 만 된다"
+      case "$MODE" in list|dry|count|execute) ;; *) die "모드는 list, dry, count, execute 중 하나여야 합니다." ;; esac
       # 배치(청크) 크기 — 실행기 --batch. TEST 실측 : 10만 862행/s · 30만 2521행/s(최적) · 50만 2475행/s
       if [[ "$MODE" == dry || "$MODE" == execute ]]; then
         if [[ -z "$BATCH" ]]; then
@@ -168,6 +170,7 @@ purge env="" file="" pick="" mode="" batch="":
       L "$(awk -F'\t' '{printf "   %2s. %-55s %s\n",$1,$2,$3}' <<<"$STEPS")"
       L "────────────────────────────────────────────────────────────"
       [[ "$MODE" == list ]] && exit 0
+      load_password
       [[ "$MODE" == execute ]] && confirm
       while IFS=$'\t' read -r n tb pl; do
         L ""; L "▶ $n. $tb ($pl) — $MODE"
@@ -209,14 +212,14 @@ purge env="" file="" pick="" mode="" batch="":
     # ══ 문장 모드 — UPDATE · DELETE · INSERT (+ SELECT) 를 골라 한 트랜잭션 ══════════════
     LIST=$(python3 "$STMT" list "$FILE")
     if [[ -z "$SEL" ]]; then
-      SEL=$( { printf 'all\t★ 쓰기 · 확인 문장 전체 (SET 은 늘 포함)\n'; awk -F'\t' '$2 != "SET" && $2 != "OTHER" {printf "%s\t%3s. %-7s %-42s 줄%-4s %s\n",$1,$1,$2,$3,$4,$5}' <<<"$LIST"; } \
-             | pick "문장 (Tab 여러 개)" --multi --delimiter=$'\t' --with-nth=2 | cut -f1 | paste -sd, -)
+      SEL=$( { awk -F'\t' '$2 != "SET" && $2 != "OTHER" {printf "%s\t%3s. %-7s %-42s 줄%-4s %s\n",$1,$1,$2,$3,$4,$5}' <<<"$LIST"; printf 'all\t★ SQL 전체 (SET은 항상 포함)\n'; } \
+             | pick "SQL (Tab 다중 선택)" --multi --delimiter=$'\t' --with-nth=2 | cut -f1 | paste -sd, -)
     fi
-    [[ ",$SEL," == *",all,"* ]] && SEL=all
+    [[ ",$SEL," != *",all,"* || "$SEL" == all ]] || die "전체와 개별 항목은 함께 선택할 수 없습니다."
     if [[ -z "$MODE" ]]; then
       if [[ "$ENV_" == none ]]; then MODE=list
       elif [[ "$ENV_" == reader ]]; then MODE=dry
-      else MODE=$(printf 'dry\tdry — 조건에 맞는 행만 센다 (바꾸지 않음)\nlist\t문장 목록만\nexecute\t★실제 실행 — 한 트랜잭션, 끝에 COMMIT/ROLLBACK 을 고른다\n' \
+      else MODE=$(printf 'dry\tDry run · 대상 건수와 실행 계획 확인\nlist\t문장 목록만\nexecute\tExecute · 다음 단계에서 트랜잭션 또는 배치 커밋 선택\n' \
                   | pick "모드" --delimiter=$'\t' --with-nth=2 | cut -f1); fi
     fi
     case "$MODE" in list|dry|execute) ;; *) die "문장 모드는 list | dry | execute" ;; esac
@@ -225,22 +228,32 @@ purge env="" file="" pick="" mode="" batch="":
     # 배치 — 없음 : 한 트랜잭션(끝에 COMMIT/ROLLBACK, 5만 행까지) · N : 한 표짜리 UPDATE · DELETE 를 PK 범위로 N행씩, 배치마다 커밋
     if [[ "$MODE" == dry || "$MODE" == execute ]]; then
       if [[ -z "$BATCH" ]]; then
-        BATCH=$(printf 'none\t배치 없음 — 한 트랜잭션, 끝에 COMMIT/ROLLBACK (5만 행까지)\n10000\t10,000 — 배치마다 커밋\n50000\t50,000 — 배치마다 커밋\n100000\t100,000 — 배치마다 커밋\ncustom\t직접 입력\n' \
-                | pick "배치" --delimiter=$'\t' --with-nth=2 | cut -f1)
+        single="한 트랜잭션 · 마지막에 COMMIT 또는 ROLLBACK 선택 (최대 5만 행)"
+        per_batch="배치마다 COMMIT"
+        if [[ "$MODE" == dry ]]; then
+          single="배치 없이 검사"
+          per_batch="배치 계획만 확인"
+        fi
+        BATCH=$(printf 'none\t%s\n10000\t10,000 · %s\n50000\t50,000 · %s\n100000\t100,000 · %s\ncustom\t직접 입력\n' \
+                  "$single" "$per_batch" "$per_batch" "$per_batch" \
+                | pick "Batch" --delimiter=$'\t' --with-nth=2 | cut -f1)
         [[ "$BATCH" == custom ]] && read -r -p "배치 크기 (1000~1000000) : " BATCH </dev/tty
       fi
       [[ "$BATCH" == none ]] && BATCH=0
       [[ "$BATCH" =~ ^[0-9]+$ ]] && (( BATCH == 0 || (BATCH >= 1000 && BATCH <= 1000000) )) || die "배치는 none(0) 또는 1000~1000000 사이 정수 ($BATCH)"
     fi
-    BLABEL="한 트랜잭션"; [[ "${BATCH:-0}" != 0 ]] && BLABEL="$(printf "%'d" "$BATCH")행씩 · 배치마다 커밋 (되돌릴 수 없음)${PURGE_SLEEP:+ · 배치 사이 ${PURGE_SLEEP}초}${PURGE_LOCK_WAIT:+ · 락 대기 ${PURGE_LOCK_WAIT}초}"
+    BLABEL="한 트랜잭션 · 마지막에 COMMIT 또는 ROLLBACK 선택"; [[ "${BATCH:-0}" != 0 ]] && BLABEL="$(printf "%'d" "$BATCH")행씩 · 배치마다 커밋 (되돌릴 수 없음)${PURGE_SLEEP:+ · 배치 사이 ${PURGE_SLEEP}초}${PURGE_LOCK_WAIT:+ · 락 대기 ${PURGE_LOCK_WAIT}초}"
+    if [[ "$MODE" == dry ]]; then BLABEL="검사만 · 변경 없음 (batch=${BATCH:-0})"; fi
+    if [[ "$MODE" == list ]]; then BLABEL="목록만"; fi
     startlog
     L "────────────────────────────────────────────────────────────"
-    L " [문장] 환경 : $ENV_   파일 : ${FILE#$OPS/}  (sha256 $SHA)   모드 : $MODE   고른 문장 : $SEL   배치 : $BLABEL"
+    L " [문장] 환경 : $ENV_   파일 : ${FILE#$OPS/}  (sha256 $SHA)   모드 : $MODE   선택한 SQL : $SEL   배치 : $BLABEL"
     [[ -n "$OLDV" ]] && L " ⚠ 옛 판 파일 — 새 판은 ${OLDV#$OPS/}"
     if [[ "$SEL" == all ]]; then L "$(awk -F'\t' '$2 != "OTHER" {printf "   %3s. %-7s %-42s %s\n",$1,$2,$3,substr($5,1,70)}' <<<"$LIST")"
     else L "$(awk -F'\t' -v want=",$SEL," '$2 == "SET" || index(want, "," $1 ",") > 0 {printf "   %3s. %-7s %-42s %s\n",$1,$2,$3,substr($5,1,70)}' <<<"$LIST")"; fi
     L "────────────────────────────────────────────────────────────"
     [[ "$MODE" == list ]] && exit 0
+    load_password
     case "$ENV_" in
       prod)   ./tun-writer.sh >/dev/null || die "writer 터널을 열지 못했다"; H=127.0.0.1; P=13307; EXP=prod ;;
       reader) "$OPS/purge-v2/measure/tun-reader.sh" || die "reader 터널을 열지 못했다"; H=127.0.0.1; P=23306; EXP=reader ;;

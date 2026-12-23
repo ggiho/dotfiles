@@ -2,6 +2,7 @@
 export JUSTFILE="${JUSTFILE:-$HOME/.config/justfile/justfile}"
 export DDB_SCRIPT_DIR="$HOME/10_Database/AWS/dynamodb"
 alias vj="vi $JUSTFILE"
+alias sj="source ~/.config/zsh/just.zsh"
 unalias j 2>/dev/null
 # Execution seam for j(). Kept as its own function so tests/test_j_wrapper.zsh
 # can override it and inspect the composed command; overriding `print -z` used
@@ -61,10 +62,24 @@ __j_vared_no_suggestion() {
   POSTDISPLAY=''
 }
 
+# Render labels but only accept IDs from the offered list.
+__j_choose() {
+  local prompt="$1" selected choice
+  shift
+  selected=$(printf '%s\n' "$@" \
+    | fzf --prompt="$prompt> " --height=40% --scheme=default --no-sort \
+      --delimiter=$'\t' --with-nth=2) || return 1
+  REPLY="${selected%%$'\t'*}"
+  for choice in "$@"; do
+    [[ "${choice%%$'\t'*}" == "$REPLY" ]] && return 0
+  done
+  return 1
+}
+
 # Return the raw argument through REPLY; presentation never changes its value.
 __j_prompt() {
   local name="$1" default="$2" hint="$3" required="$4" step="$5" total="$6"
-  local input_value="$default" selected choice choice_key choice_label
+  local input_value="$default" choice choice_key choice_label
   local controls='Enter: 기본값 유지 · Ctrl-C: 취소'
   local -a choices=() ordered=()
   case "$default" in
@@ -72,6 +87,8 @@ __j_prompt() {
       choices=($'false\t사용 안 함 · false' $'true\t사용함 · true') ;;
   esac
   case "$name" in
+    execute)
+      choices=($'false\tDry run · 변경 없이 확인' $'true\tExecute · 실제 반영') ;;
     on_exist)
       choices=($'error\t일반 적재: 기존 객체가 있으면 중단'
                $'ignore\t일반 적재: 기존 객체의 DDL 무시'
@@ -89,7 +106,7 @@ __j_prompt() {
       choices=($'false\t일반 / 파일 매핑 · false' $'true\t대화형 매핑 · true') ;;
   esac
   (( ${#choices[@]} )) && controls='Enter: 선택 · Esc: 취소'
-  __j_card "설정 $step/$total" "$name" \
+  __j_card "설정 $step${total:+/$total}" "$name" \
     설명 "${hint:-사용할 값을 입력하세요}" \
     구분 "$required" 기본값 "${default:-(비움)}" \
     조작 "$controls"
@@ -103,15 +120,8 @@ __j_prompt() {
         ordered+=("$choice_key"$'\t'"$choice_label")
       fi
     done
-    selected=$(printf '%s\n' "${ordered[@]}" \
-      | fzf --prompt="$name> " --height=40% --scheme=default --no-sort \
-        --delimiter=$'\t' --with-nth=2) || return 1
-    [[ -n "$selected" ]] || return 1
-    REPLY="${selected%%$'\t'*}"
-    for choice in "${choices[@]}"; do
-      [[ "${choice%%$'\t'*}" == "$REPLY" ]] && return 0
-    done
-    return 1
+    __j_choose "$name" "${ordered[@]}"
+    return
   fi
   local saved_suggestion=''
   zmodload zsh/zleparameter
@@ -149,7 +159,7 @@ __j_schema_prompt() {
   if [[ -n "$default" ]]; then
     schema_options+=("1"$'\t'"[기본값 유지] $default")
   else
-    schema_options+=($'1\t[비움] 매핑 파일/덤프의 스키마 사용 (대화형이면 뒤에서 선택)')
+    schema_options+=($'1\t[기본값] 덤프 또는 매핑 파일에 지정된 스키마 사용')
   fi
   schema_options+=($'2\t[직접 입력] 스키마 이름 입력')
   if [[ -n "$schemas" ]]; then
@@ -159,12 +169,16 @@ __j_schema_prompt() {
       schema_options+=("${#schema_values[@]}"$'\t'"$schema")
     done
   fi
-  __j_card "설정 $step/$total" target_schema \
-    '대상 서버' "$target_host:$target_port" '접속 계정' "$target_user" \
-    설명 "${hint:-대상 DB의 스키마를 선택하세요}" 조회 "$lookup" \
-    조작 'Enter: 선택 · Esc: 취소'
+  if [[ -n "$total" ]]; then
+    __j_card "설정 $step/$total" target_schema \
+      '대상 서버' "$target_host:$target_port" '접속 계정' "$target_user" \
+      설명 "${hint:-대상 DB의 스키마를 선택하세요}" 조회 "$lookup" \
+      조작 'Enter: 선택 · Esc: 취소'
+  elif [[ "$lookup" != '목록 조회 완료' ]]; then
+    __j_card 'Schema' "$lookup"
+  fi
   selected=$(printf '%s\n' "${schema_options[@]}" \
-    | fzf --prompt='target_schema> ' --height=40% --scheme=default --no-sort \
+    | fzf --prompt='Schema> ' --height=40% --scheme=default --no-sort \
       --delimiter=$'\t' --with-nth=2) || return 1
   choice_id="${selected%%$'\t'*}"
   [[ "$choice_id" == <-> ]] || return 1
@@ -174,6 +188,7 @@ __j_schema_prompt() {
   else
     REPLY="${schema_values[$choice_id]}"
   fi
+  [[ -n "$total" ]] || return 0
   __j_card '대상 스키마' "${REPLY:-(매핑 파일/덤프 설정)}" \
     '대상 서버' "$target_host:$target_port" '접속 계정' "$target_user"
 }
@@ -182,13 +197,16 @@ __j_mapping_prompt() {
   local default="$1" hint="$2" required="$3" step="$4" total="$5"
   local helper="${JUSTFILE:h}/lib/mysqlsh_load.py" mapping_list='' lookup selected choice_id mapping_file
   local -a mapping_values=("$default" '') mapping_choices=()
-  if [[ -f "$helper" ]] && mapping_list=$(python3 "$helper" --list-mappings "$PWD"); then
-    lookup='현재 폴더와 하위 한 단계의 저장된 매핑'
+  if [[ -f "$helper" ]] && mapping_list=$(python3 "$helper" --list-mappings "${7:-$PWD}"); then
+    lookup='저장된 매핑이 없습니다.'
+    [[ -z "$mapping_list" ]] || lookup='저장된 매핑을 선택할 수 있습니다.'
   else
-    lookup='목록 조회 실패 · 실행 단계에서 선택하거나 직접 입력하세요'
+    lookup='목록을 불러오지 못했습니다. 파일 경로를 직접 입력할 수 있습니다.'
   fi
   if [[ -n "$default" ]]; then
     mapping_choices+=("1"$'\t'"[기본값 유지] $default")
+  elif [[ "${6-}" == new ]]; then
+    mapping_choices+=($'1\t[새 매핑] 테이블과 컬럼 직접 연결')
   else
     mapping_choices+=($'1\t[나중에 선택] 덤프 선택 후 파일/새 테이블 매핑 선택')
   fi
@@ -200,9 +218,11 @@ __j_mapping_prompt() {
       mapping_choices+=("${#mapping_values[@]}"$'\t'"$mapping_file")
     done
   fi
-  __j_card "설정 $step/$total" mapping \
-    설명 "${hint:-저장된 매핑을 선택하거나 덤프 선택 후 새로 연결하세요}" \
-    조회 "$lookup" 조작 'Enter: 선택 · Esc: 취소'
+  if [[ "${6-}" == new ]]; then
+    __j_card Mapping "$lookup" '선택' '새 매핑 또는 JSON 파일'
+  else
+    __j_card "설정 $step${total:+/$total}" mapping 설명 "$hint" 조회 "$lookup"
+  fi
   selected=$(printf '%s\n' "${mapping_choices[@]}" \
     | fzf --prompt='mapping> ' --height=40% --scheme=default --no-sort \
       --delimiter=$'\t' --with-nth=2) || return 1
@@ -211,10 +231,223 @@ __j_mapping_prompt() {
   (( choice_id >= 1 && choice_id <= ${#mapping_values[@]} )) || return 1
   if (( choice_id == 2 )); then
     __j_prompt mapping "$default" "$hint" "$required" "$step" "$total" || return 1
+    [[ -n "$REPLY" ]] || return 1
   else
     REPLY="${mapping_values[$choice_id]}"
   fi
-  __j_card '매핑 설정' "${REPLY:-(덤프 선택 후 파일/테이블 연결 선택)}"
+  [[ "${6-}" == new ]] || __j_card '매핑 설정' "${REPLY:-(덤프 선택 후 파일/테이블 연결 선택)}"
+}
+
+# Select the source before approval. Keep the path separate from the fzf label.
+__j_dump_prompt() {
+  local meta dir
+  local -a dirs=() choices=()
+  for meta in ./@.json(N.) ./*/@.json(ND.); do
+    dir="${meta:h}"
+    [[ "$dir" != *$'\n'* ]] || continue
+    dirs+=("$dir")
+    choices+=("${#dirs[@]}"$'\t'"${dir#./}")
+  done
+  if (( ${#dirs[@]} )); then
+    __j_choose 'Dump' "${choices[@]}" $'manual\t[직접 입력] 다른 덤프 폴더 지정' || return 1
+  else
+    REPLY=manual
+  fi
+  if [[ "$REPLY" == manual ]]; then
+    __j_prompt Dump '' '@.json이 있는 덤프 폴더 경로를 입력하세요.' 필수 2 '' || return 1
+    dir="${REPLY/#\~\//$HOME/}"
+  else
+    dir="${dirs[$REPLY]}"
+  fi
+  [[ -n "$dir" ]] || return 1
+  if [[ ! -f "$dir/@.json" ]]; then
+    __j_card 'Dump' "$dir" '오류' '@.json 파일을 찾을 수 없습니다.'
+    return 1
+  fi
+  REPLY="${dir:a}"
+}
+
+__j_sql_file() {
+  local file
+  local -a files=() choices=()
+  for file in ./*.sql(N.) ./*/*.sql(N.); do
+    [[ "$file" == *$'\n'* ]] && continue
+    files+=("$file")
+    choices+=("${#files[@]}"$'\t'"${file#./}")
+  done
+  if (( ${#files[@]} )); then
+    __j_choose 'SQL' "${choices[@]}" $'manual\t[직접 입력] 다른 SQL 파일 지정' || return 1
+  else
+    REPLY=manual
+  fi
+  if [[ "$REPLY" == manual ]]; then
+    __j_prompt SQL '' 'SQL 파일 경로' 필수 2 '' || return 1
+    file="${REPLY/#\~\//$HOME/}"
+  else
+    file="${files[$REPLY]}"
+  fi
+  [[ -n "$file" ]] || return 1
+  if [[ ! -f "$file" || ! -r "$file" ]]; then
+    __j_card SQL "$file" 오류 '파일을 읽을 수 없습니다.'
+    return 1
+  fi
+  REPLY="${file:a}"
+}
+
+__j_mysql_file_args() {
+  local operation="$1" host="$2" user="$3" port="$4" label="$5"
+  local sql sql_label batch=1000 first=1 mode
+  if [[ "$operation" == mysql-run-file ]]; then
+    [[ "$label" != '직접 입력' ]] || label="$host"
+    __j_sql_file || return 1
+    sql="$REPLY"
+    sql_label="$sql"
+    [[ "${sql:h}" -ef . ]] && sql_label="${sql:t}"
+    while true; do
+      __j_card 'mysql-run-file' "$label" 'SQL' "$sql_label" 'Batch' "$batch" '시작 줄' "$first"
+      __j_choose Action $'dry\tDry run · 첫 배치 실행 후 ROLLBACK' \
+        $'execute\tExecute · 배치마다 COMMIT' $'edit\tSettings · 배치 크기와 시작 줄' || return 1
+      mode="$REPLY"
+      [[ "$mode" == edit ]] || break
+      __j_prompt batch "$batch" '배치 크기' 선택 1 2 || return 1
+      batch="$REPLY"
+      __j_prompt from "$first" '시작 줄 번호' 선택 2 2 || return 1
+      first="$REPLY"
+    done
+    reply=("$sql" "$label" "$mode" "$batch" "$first")
+    return 0
+  fi
+  if [[ "$label" == '직접 입력' || -z "$user" ]]; then
+    __j_prompt user "$user" '접속 계정' 필수 1 2 || return 1
+    user="$REPLY"
+    [[ -n "$user" ]] || return 1
+    __j_prompt port "$port" '접속 포트' 선택 2 2 || return 1
+    port="$REPLY"
+  fi
+  if [[ "$operation" == mysql-import-users ]]; then
+    __j_sql_file || return 1
+    reply=("$host" "$user" "$REPLY" "$port")
+  else
+    reply=("$host" "$user" users_raw.sql users_sanitized.sql "$port")
+  fi
+}
+
+# Build the positional mysqlsh-load arguments after a single choice of intent.
+__j_mysqlsh_load_args() {
+  local host="$1" user="$2" port="${3:-3306}" threads=4 mode schema
+  local on_exist=error force_drop=false mapping='' duplicates=error dry_run=false
+  local interactive=false clear_target=false summary row_policy=''
+  local -a details=()
+  local entry="${5:-mysqlsh-load}"
+  __j_dump_prompt || return 1
+  local dump_dir="$REPLY" dump_label="$REPLY"
+  if [[ "$dump_dir" -ef . ]]; then
+    dump_label="./ (${dump_dir:t})"
+  elif [[ "${dump_dir:h}" -ef . ]]; then
+    dump_label="${dump_dir:t}"
+  fi
+  if [[ -z "$user" ]]; then
+    __j_prompt user '' '접속 계정' 필수 1 1 || return 1
+    user="$REPLY"
+    [[ -n "$user" ]] || return 1
+  fi
+  while true; do
+    __j_card '접속 대상' "${4:-직접 입력}" '연결' "$user@$host:$port" 'Dump' "$dump_label" 'Threads' "$threads"
+    if [[ "$entry" == mysqlsh-load-map ]]; then
+      mode=map
+      break
+    fi
+    __j_choose 'Mode' \
+      $'error\tLoad · 같은 이름의 테이블이 있으면 중단 [기본]' \
+      $'ignore\tIgnore · 기존 테이블을 다시 만들지 않고 로드' \
+      $'map\tMapping · 테이블과 컬럼을 직접 연결하거나 저장한 매핑 사용' \
+      $'clear\tTRUNCATE · 같은 이름의 테이블을 비우고 다시 로드 (롤백 불가)' \
+      $'drop\tDROP + CREATE · 기존 테이블을 삭제하고 다시 생성' \
+      $'edit\tSettings · 계정, 포트, 스레드 수 변경' || return 1
+    mode="$REPLY"
+    [[ "$mode" == edit ]] || break
+    __j_prompt user "$user" '접속 계정' 필수 1 3 || return 1
+    user="$REPLY"
+    __j_prompt port "$port" '접속 포트' 선택 2 3 || return 1
+    port="$REPLY"
+    __j_prompt threads "$threads" '병렬 적재 스레드 수' 선택 3 3 || return 1
+    threads="$REPLY"
+  done
+
+  __j_schema_prompt "$host" "$user" "$port" '' '대상 스키마를 입력하세요.' 선택 4 '' || return 1
+  schema="$REPLY"
+  case "$mode" in
+    error|ignore|drop)
+      on_exist="$mode"
+      summary='Load · 같은 이름의 테이블이 있으면 중단'
+      [[ "$mode" == ignore ]] && summary='Ignore · 기존 테이블을 다시 만들지 않고 로드'
+      if [[ "$mode" == drop ]]; then
+        summary='DROP + CREATE · 기존 테이블을 삭제하고 다시 생성'
+        local ddl_only
+        ddl_only=$(python3 -c 'import json,sys; print(int(bool(json.load(open(sys.argv[1])).get("options",{}).get("ddlOnly"))))' "$dump_dir/@.json") || return 1
+        if [[ "$ddl_only" == 1 ]]; then
+          __j_card 'DDL only' '이 덤프에는 데이터가 없습니다.' '주의' '기존 데이터를 삭제하고 빈 테이블만 생성합니다.'
+          __j_choose 'DROP' $'cancel\t취소 [기본]' $'force\t기존 데이터를 삭제하고 빈 테이블 생성' || return 1
+          [[ "$REPLY" == force ]] || return 1
+          force_drop=true
+          details+=('주의' '데이터가 없는 DDL 전용 덤프입니다.')
+        fi
+      fi ;;
+    clear)
+      clear_target=true
+      summary='TRUNCATE · 같은 이름의 테이블을 비우고 다시 로드' ;;
+    map)
+      __j_mapping_prompt '' '새로 만들거나 저장한 매핑을 선택하세요' 선택 5 '' new "$dump_dir" || return 1
+      mapping="$REPLY"
+      if [[ -n "$mapping" && ! -f "$mapping" ]]; then
+        __j_card 'Mapping' "$mapping" '오류' '매핑 파일을 찾을 수 없습니다.'
+        return 1
+      fi
+      if [[ -z "$mapping" || "$entry" == mysqlsh-load-map ]]; then
+        interactive=true
+        [[ -z "$mapping" ]] || details+=('Mapping' "${mapping:t}")
+        summary='Mapping · 테이블과 컬럼 직접 연결'
+        __j_choose 'Data' $'false\t기존 데이터 유지 · 중복 처리 방식은 매핑 후 선택' $'true\tTRUNCATE · 매핑한 테이블의 모든 행 삭제 (롤백 불가)' || return 1
+        clear_target="$REPLY"
+        row_policy='테이블 연결 후 선택'
+      else
+        summary='Mapping · 저장된 매핑 사용'
+        details+=('Mapping' "${mapping#"$PWD"/}")
+        __j_choose 'Duplicates' \
+          $'error\tError · 테이블이 비어 있을 때만 로드 [기본]' \
+          $'skip\tSkip · 중복된 행은 건너뛰기' \
+          $'replace\tReplace · 키가 중복된 행만 교체' \
+          $'clear\tTRUNCATE · 매핑한 테이블을 비우고 다시 로드 (롤백 불가)' || return 1
+        if [[ "$REPLY" == clear ]]; then
+          clear_target=true
+        else
+          duplicates="$REPLY"
+          row_policy="$duplicates"
+        fi
+      fi ;;
+  esac
+  if [[ "$mode" == (clear|map) ]]; then
+    __j_choose 'Action' $'false\tLoad · 검사 후 데이터 로드' $'true\tDry run · 검사만 진행 (데이터 변경 없음)' || return 1
+    dry_run="$REPLY"
+    if [[ "$clear_target" == true ]]; then
+      details+=('기존 데이터' 'TRUNCATE · 모든 행 삭제 (롤백 불가)')
+    else
+      details+=('Duplicates' "$row_policy")
+    fi
+    if [[ "$dry_run" == true ]]; then
+      details+=('Dry run' '검사만 진행합니다. 데이터는 변경되지 않습니다.')
+    fi
+  fi
+  local schema_label="${schema:-(덤프 또는 매핑 파일의 기본값)}"
+  [[ "$interactive" == true && -z "$schema" ]] && schema_label='매핑 단계에서 선택'
+  __j_card "$entry" "$summary" 'Dump' "$dump_label" 'Host' "$user@$host:$port" \
+    'Schema' "$schema_label" "${details[@]}"
+  if [[ "$entry" == mysqlsh-load-map ]]; then
+    reply=("$host" "$user" "$port" "$threads" "$schema" "$mapping" error "$dry_run" "$clear_target" false "$dump_dir")
+  else
+    reply=("$host" "$user" "$port" "$threads" "$schema" "$on_exist" "$force_drop" \
+      "$mapping" "$duplicates" "$dry_run" "$interactive" "$clear_target" false "$dump_dir")
+  fi
 }
 
 j() {
@@ -232,11 +465,11 @@ j() {
   fi
 
   local selected recipe sig rest param name default val cmd dry line fzf_selected
-  local -a params args db_hosts db_labels db_users host_options just_lines
+  local -a params args db_hosts db_labels db_users db_ports host_options just_lines reply
   local -A hints
   local -A input_values=()
   local hosts_file="${MYSQL_HOSTS_FILE:-$HOME/.config/mysql/hosts}"
-  local selected_user=""
+  local selected_user="" selected_port="" _picked_label="직접 입력"
 
   # ── Parse module declarations: `mod NAME 'PATH'` / `mod? NAME 'PATH'` ──
   local -a mod_names mod_paths
@@ -325,15 +558,40 @@ j() {
   params=()
   [[ -n "$rest" ]] && params=("${(z)rest}")
 
+  # Recipes that need metadata before asking for options own the later prompts.
+  local quick_load=0 file_flow=0 picker=0 late=0
+  args=()
+  if (( ! is_mod )); then
+    case "$recipe" in
+      mysqlsh-load|mysqlsh-load-map)
+        if [[ "${params[-1]-}" == indir=* && "${params[-2]-}" == pick_mapping=* ]]; then
+          quick_load=1
+          late=1
+        fi ;;
+      mysql-import-users|mysql-dump-users|mysql-run-file)
+        file_flow=1; late=1; params=(host)
+        [[ "$recipe" == mysql-dump-users ]] && picker=1 ;;
+      mysqlsh-dump|mysqlsh-dump-ddl|pt-osc|ddb-create|ddb-add-gsi|ddb-describe|ddb-count|ddb-query|ddb-list)
+        picker=1; late=1; params=()
+        [[ "$recipe" == pt-osc ]] && args=('') ;;
+      purge|chunk|ddb-copy|ddb-copy-data|mysql-pk-sync) late=1 ;;
+    esac
+  fi
   local default_user="" input_step=0 input_required
   if [[ -f "$hosts_file" ]]; then
-    local _line _label _host _user
+    local _line _label _host _user _port
     while IFS= read -r _line; do
       [[ -z "$_line" || "$_line" == \#* ]] && continue
+      if (( quick_load || file_flow )) && [[ "$_line" == *:pg:* || "$_line" == *:postgres:* || "$_line" == *:postgresql:* ]]; then
+        continue
+      fi
       _label="${_line%%:*}"
       _host="${_line#*:}"
+      _port="${_host#*:}"
+      db_ports+=("${_port%%:*}")
       _host="${_host%%:*}"
-      _user="${_line##*:}"
+      _user="${_port#*:}"
+      _user="${_user%%:*}"
       db_labels+=("$_label")
       db_hosts+=("$_host")
       db_users+=("$_user")
@@ -342,7 +600,6 @@ j() {
     done < "$hosts_file"
   fi
 
-  args=()
   for param in "${params[@]}"; do
     (( input_step += 1 ))
     name=${param%%=*}
@@ -356,9 +613,10 @@ j() {
     fi
 
     if [[ "$name" == *host* && ${#host_options[@]} -gt 0 ]]; then
-      local _q="" _sel="" _out="" _picked_label="직접 입력"
+      local _q="" _sel="" _out=""
+      _picked_label="직접 입력"
       _out=$(printf '%s\n' "${host_options[@]}" \
-        | fzf --prompt="$name> " --height=40% --print-query)
+        | fzf --prompt="$name> " --height=40% --print-query) || [[ $? == 1 && -n "$_out" ]] || return 1
       if [[ "$_out" == *$'\n'* ]]; then
         _q="${_out%%$'\n'*}"
         _sel="${_out#*$'\n'}"
@@ -372,6 +630,7 @@ j() {
           if [[ "${host_options[$idx]}" == "$_sel" ]]; then
             val="${db_hosts[$idx]}"
             selected_user="${db_users[$idx]}"
+            selected_port="${db_ports[$idx]}"
             _picked_label="${db_labels[$idx]}"
             matched=1
             break
@@ -382,9 +641,10 @@ j() {
         # typed a host not in the list -> use it as-is (user falls back to default_user)
         val="$_q"
       else
-        vared -p "$name: " val
+        __j_prompt "$name" '' '호스트 이름' 필수 1 '' || return 1
+        val="$REPLY"
       fi
-      __j_card '접속 대상' "$_picked_label" "$name" "$val" \
+      (( quick_load )) || __j_card '접속 대상' "$_picked_label" "$name" "$val" \
         '기본 계정' "${selected_user:-$default_user}"
     else
       if [[ "$name" == *user* ]]; then
@@ -409,13 +669,29 @@ j() {
       val="$REPLY"
     fi
 
+    if (( quick_load || file_flow )) && [[ "$name" == host ]]; then
+      [[ -n "$val" ]] || return 1
+      [[ "$selected_port" == <-> ]] || selected_port=3306
+      if (( file_flow )); then
+        __j_mysql_file_args "$recipe" "$val" "${selected_user:-$default_user}" "$selected_port" "$_picked_label" || return 1
+      else
+        __j_mysqlsh_load_args "$val" "${selected_user:-$default_user}" "$selected_port" "$_picked_label" "$recipe" || return 1
+      fi
+      args=("${reply[@]}")
+      # The interactive mapper reviews the actual table/column plan and asks
+      # for approval itself. Do not ask to run before those selections.
+      if [[ "$recipe" == mysqlsh-load && "${args[11]-}" == true ]]; then
+        needs_confirm=0
+      fi
+      break
+    fi
     args+=("$val")
     input_values[$name]="$val"
     val=""
   done
 
   # Reject known incompatible mapping options before confirmation or history.
-  if (( ! is_mod )) && [[ "$recipe" == mysqlsh-load-map || \
+  if (( ! is_mod && ! quick_load )) && [[ "$recipe" == mysqlsh-load-map || \
       ( "$recipe" == mysqlsh-load && ( -n "${input_values[mapping]-}" || "${input_values[interactive]:-false}" == true || "${input_values[clear_target]:-false}" == true ) ) ]]; then
     local ddl_policy="${input_values[on_exist]:-error}" drop_forced="${input_values[force_drop]:-false}"
     if [[ "$ddl_policy" == drop || "$drop_forced" != false ]]; then
@@ -483,13 +759,25 @@ print(text, end="")')
     replay+=" ${(q-)_a}"
   done
 
-  print -u2 -- "→ ${invoke_prefix:+$invoke_prefix }$recipe ${args[*]}"
+  if (( picker )); then
+    replay="J_PICKER=1 $replay"
+  fi
+  (( quick_load || file_flow || picker )) || print -u2 -- "→ ${invoke_prefix:+$invoke_prefix }$recipe ${args[*]}"
 
   # Confirm before recording history, so an aborted run leaves no trace of a
   # command that never happened.
-  if (( needs_confirm )) && ! __j_confirm "Run $recipe?"; then
+  local confirm_text="Run $recipe?"
+  (( quick_load )) && confirm_text="$recipe · 위 설정으로 진행할까요?"
+  if (( needs_confirm )) && ! __j_confirm "$confirm_text"; then
     print -u2 -- 'Aborted.'
     return 1
+  fi
+
+  # An in-recipe picker or confirmation can still abort. Publish only completed
+  # interactive runs. Replays reopen the same pickers without embedding their input.
+  if (( late )); then
+    local -x J_PICKER=1
+    __j_exec "$quoted_cmd" || return $?
   fi
 
   print -s -- "$replay"
@@ -501,7 +789,7 @@ print(text, end="")')
   fi
   # zsh preserves the recipe status across always, including on interruption.
   {
-    __j_exec "$quoted_cmd"
+    (( late )) || __j_exec "$quoted_cmd"
   } always {
     local recipe_rc=$?
     if [[ -n "$replay_id" ]]; then

@@ -177,6 +177,35 @@ END {
 }
 '''
 
+# Shared bash controls for recipes whose choices depend on live metadata.
+PICKER_UI := '''
+ui_pick() {
+  local prompt="$1" row choice
+  shift
+  row=$(printf '%s\n' "$@" | fzf --prompt="$prompt> " --height=40% --scheme=default --no-sort --delimiter=$'\t' --with-nth=2) || return 130
+  for choice in "$@"; do
+    if [[ "$row" == "$choice" ]]; then
+      printf '%s\n' "${row%%$'\t'*}"
+      return 0
+    fi
+  done
+  return 130
+}
+ui_action() {
+  ui_pick Action $'false\tDry run · 변경 없이 확인' $'true\tExecute · 실제 반영'
+}
+ui_confirm() {
+  local answer
+  printf '%s [y/N] ' "$1" >&2
+  read -r answer || return 130
+  case "$answer" in y|Y|yes|YES) ;; *) echo "취소했습니다." >&2; return 130 ;; esac
+}
+ui_cancel() {
+  if [[ "${J_PICKER:-}" == 1 ]]; then exit 130; fi
+  exit 0
+}
+'''
+
 # Host picker + Keychain auth for the Postgres/Redshift recipes. Only pg-typed
 # entries in the hosts file (field 5) are offered.
 PG_CONNECT       := '''
@@ -307,7 +336,9 @@ def trunc($n): if (. | length) > $n then (.[0:$n-1] + "…") else . end;
 DDB_PICK        := '''
 pick_or_type() {
   local out sel
-  out=$(fzf --prompt="$1> " --height=40% --scheme=default --print-query) || true
+  out=$(fzf --prompt="$1> " --height=40% --scheme=default --print-query) || {
+    [[ $? == 1 && -n "$out" ]] || return 130
+  }
   # --print-query puts the typed text on line 1 and the selection on line 2.
   sel=$(printf '%s\n' "$out" | sed -n 2p)
   [ -n "$sel" ] || sel=$(printf '%s\n' "$out" | sed -n 1p)
@@ -441,59 +472,57 @@ _mysqlsh-dump-impl ddl_only threads outdir:
     false) suffix="" ;;
     *)     echo "ddl_only must be true or false (got: $ddl_only)" >&2; exit 1 ;;
   esac
-  # Never empty, so expanding it stays safe under `set -u`.
-  common_args=(--threads={{threads}} --consistent=false --compression=zstd)
-  [ "$ddl_only" = true ] && common_args+=(--ddlOnly=true)
+  {{PICKER_UI}}
+  threads={{quote(threads)}}
+  out={{quote(outdir)}}
   HOSTS_FILE="{{HOSTS_FILE}}"
-  selected=$(grep -v '^#' "$HOSTS_FILE" | grep -v '^$' | \
-    fzf --prompt="dump host> " --height=40% --scheme=default || true)
-  [ -z "$selected" ] && exit 0
-  host=$(echo "$selected" | cut -d: -f2)
-  port=$(echo "$selected" | cut -d: -f3)
-  user=$(echo "$selected" | cut -d: -f4)
-  pw=$(security find-generic-password -s "mysql-db-connect" -a "$user" -w 2>/dev/null || true)
-  [ -z "$pw" ] && { echo "Keychain에 비밀번호 없음 (account=$user)" >&2; exit 1; }
+  {{MYSQL_CONNECT}}
+  raw=$(pick_host "dump host") || ui_cancel
+  setup_conn "dump host" "$raw" || exit 1
   all_marker="[ALL SCHEMAS (dump-instance)]"
-  # Tab selects several schemas; util dump-schemas takes a list. Picking the ALL
-  # marker switches to dump-instance instead.
-  schemas=$( { echo "$all_marker"; \
-    MYSQL_PWD="$pw" mysql -h "$host" -P "$port" -u "$user" -Nse \
-      "SELECT schema_name FROM information_schema.schemata \
-       WHERE schema_name NOT IN ('mysql','sys','information_schema','performance_schema') \
-       ORDER BY schema_name"; } | \
-    fzf --multi --prompt="dump schemas (Tab=multi)> " --height=50% --scheme=default || true)
-  [ -z "$schemas" ] && exit 0
-  schema_count=$(printf '%s\n' "$schemas" | grep -c .)
-  if printf '%s\n' "$schemas" | grep -qxF "$all_marker"; then
-    database="$all_marker"
-  elif [ "$schema_count" -eq 1 ]; then
-    database="$schemas"
-  else
-    database="multi"
+  available=$(run_sql -Nse "SELECT schema_name FROM information_schema.schemata
+    WHERE schema_name NOT IN ('mysql','sys','information_schema','performance_schema')
+    ORDER BY schema_name")
+  [[ -n "$available" ]] || { echo "덤프할 스키마가 없습니다." >&2; exit 1; }
+  schemas=$(printf '%s\n' "$available" "$all_marker" |
+    fzf --multi --prompt="dump schemas> " --height=50% --scheme=default --no-sort) || ui_cancel
+  [[ -n "$schemas" ]] || ui_cancel
+  mapfile -t schema_args <<< "$schemas"
+  schema_count=${#schema_args[@]}
+  database="${schema_args[0]}"
+  if grep -qxF "$all_marker" <<< "$schemas" && (( schema_count != 1 )); then
+    echo "ALL SCHEMAS는 단독으로 선택하세요." >&2; exit 1
   fi
-  all_tbl_marker="[ALL TABLES]"
   tbl_array=()
-  # A single schema can be narrowed to individual tables. Several schemas (or the
-  # ALL marker) stay on the whole-schema path, since util dump-tables takes one
-  # schema at a time.
-  if [ "$database" != "$all_marker" ] && [ "$schema_count" -eq 1 ]; then
-    # -D connects to the schema so DATABASE() supplies it; the name is never
-    # interpolated into SQL. Avoids backslash-escaped quotes, which the `j`
-    # wrapper's re-quoting turns into an unterminated string.
-    mapfile -t tbl_picks < <( { echo "$all_tbl_marker"; \
-      MYSQL_PWD="$pw" mysql -h "$host" -P "$port" -u "$user" -D "$database" -Nse \
-        "SELECT table_name FROM information_schema.tables \
-         WHERE table_schema=DATABASE() AND table_type='BASE TABLE' \
-         ORDER BY table_name"; } \
-      | fzf --multi --prompt="dump tables (Tab=multi, Esc=cancel)> " --height=60% --scheme=default \
-      | grep .)
-    [ "${#tbl_picks[@]}" -gt 0 ] || { echo "No tables selected" >&2; exit 0; }
-    if ! printf '%s\n' "${tbl_picks[@]}" | grep -qxF "$all_tbl_marker"; then
-      tbl_array=("${tbl_picks[@]}")
+  scope="$schemas"
+  if [[ "$database" != "$all_marker" && "$schema_count" == 1 ]]; then
+    all_tbl_marker="[ALL TABLES]"
+    available=$(run_sql -D "$database" -Nse "SELECT table_name FROM information_schema.tables
+      WHERE table_schema=DATABASE() AND table_type='BASE TABLE' ORDER BY table_name")
+    tables=$(printf '%s\n' "$all_tbl_marker" "$available" | grep . |
+      fzf --multi --prompt="dump tables> " --height=60% --scheme=default --no-sort) || ui_cancel
+    [[ -n "$tables" ]] || ui_cancel
+    if grep -qxF "$all_tbl_marker" <<< "$tables"; then
+      [[ "$tables" == "$all_tbl_marker" ]] || { echo "ALL TABLES는 단독으로 선택하세요." >&2; exit 1; }
+    else
+      mapfile -t tbl_array <<< "$tables"
     fi
+    scope="$database · $tables"
   fi
+  if [[ "${J_PICKER:-}" == 1 ]]; then
+    while true; do
+      printf 'Host  %s@%s:%s\nScope %s\nThreads %s · Output %s\n' "$user" "$host" "$port" "$scope" "$threads" "${out:-자동 생성}" >&2
+      action=$(ui_pick Action $'dump\tDump · 선택한 범위로 시작' $'edit\tSettings · 스레드 수와 출력 경로 변경') || ui_cancel
+      [[ "$action" == dump ]] && break
+      read -r -p "Threads [$threads] > " value || ui_cancel
+      threads="${value:-$threads}"
+      read -r -p "Output [자동 생성] > " out || ui_cancel
+    done
+  fi
+  [[ "$threads" =~ ^[1-9][0-9]*$ ]] || { echo "Threads는 양의 정수여야 합니다." >&2; exit 1; }
+  common_args=(--threads="$threads" --consistent=false --compression=zstd)
+  [ "$ddl_only" = true ] && common_args+=(--ddlOnly=true)
   timestamp=$(date +%Y%m%d_%H%M%S)
-  out="{{outdir}}"
   dump_log=$(mktemp)
   trap 'rm -f "$dump_log"' EXIT
   if [ "${#tbl_array[@]}" -gt 0 ]; then
@@ -512,9 +541,6 @@ _mysqlsh-dump-impl ddl_only threads outdir:
     else
       [ -z "$out" ] && out="dump_${schema_count}schemas${suffix}_${timestamp}"
     fi
-    # Word splitting is what turns the newline-separated picks into separate
-    # arguments, so build an array rather than interpolating the variable.
-    mapfile -t schema_args < <(printf '%s\n' "$schemas" | grep .)
     printf '%s\n' "$pw" | mysqlsh --host="$host" --port="$port" --user="$user" --passwords-from-stdin \
       -- util dump-schemas "${schema_args[@]}" \
       --outputUrl="$out" "${common_args[@]}" 2>&1 | tee "$dump_log"
@@ -545,17 +571,22 @@ _mysqlsh-dump-impl ddl_only threads outdir:
 # note: mapping format and examples: docs/mysqlsh-load.md; mapped imports do not use loadDump progress files
 
 [group('mysqlsh')]
-[confirm("Load dump into " + host + " (schema: " + target_schema + ", on_exist=" + on_exist + ", mapping=" + mapping + ", duplicates=" + duplicates + ", dry_run=" + dry_run + ", interactive=" + interactive + ", clear_target=" + clear_target + ")?")]
-mysqlsh-load host user port="3306" threads="4" target_schema="" on_exist="error" force_drop="false" mapping="" duplicates="error" dry_run="false" interactive="false" clear_target="false":
+[confirm("Load dump " + indir + " into " + host + " (schema: " + target_schema + ", on_exist=" + on_exist + ", mapping=" + mapping + ", duplicates=" + duplicates + ", dry_run=" + dry_run + ", interactive=" + interactive + ", clear_target=" + clear_target + ")?")]
+mysqlsh-load host user port="3306" threads="4" target_schema="" on_exist="error" force_drop="false" mapping="" duplicates="error" dry_run="false" interactive="false" clear_target="false" pick_mapping="true" indir="":
   #!/usr/bin/env bash
   set -euo pipefail
 
-  mapfile -t dumps < <(find . -maxdepth 2 -type f -name '@.json' 2>/dev/null | sed 's:/@\.json$::' | sort)
-  if [ "${#dumps[@]}" -gt 0 ]; then
-    indir=$(printf '%s\n' "${dumps[@]}" | \
-      fzf --prompt="load dir> " --height=40% --scheme=default || true)
+  indir={{quote(indir)}}
+  if [ -n "$indir" ]; then
+    [ -f "$indir/@.json" ] || { echo "덤프를 찾을 수 없습니다: $indir/@.json" >&2; exit 1; }
   else
-    read -rp "dump directory (경로 직접 입력): " indir
+    mapfile -t dumps < <(find . -maxdepth 2 -type f -name '@.json' 2>/dev/null | sed 's:/@\.json$::' | sort)
+    if [ "${#dumps[@]}" -gt 0 ]; then
+      indir=$(printf '%s\n' "${dumps[@]}" | \
+        fzf --prompt="load dir> " --height=40% --scheme=default || true)
+    else
+      read -rp "dump directory (경로 직접 입력): " indir
+    fi
   fi
   [ -z "$indir" ] && exit 0
   [ -d "$indir" ] || { echo "디렉토리 없음: $indir" >&2; exit 1; }
@@ -566,10 +597,13 @@ mysqlsh-load host user port="3306" threads="4" target_schema="" on_exist="error"
   dry_run={{quote(dry_run)}}
   interactive={{quote(interactive)}}
   clear_target={{quote(clear_target)}}
+  pick_mapping={{quote(pick_mapping)}}
   case "$dry_run" in true|false) ;; *) echo "dry_run must be true or false" >&2; exit 1 ;; esac
   case "$interactive" in true|false) ;; *) echo "interactive must be true or false" >&2; exit 1 ;; esac
   case "$clear_target" in true|false) ;; *) echo "clear_target must be true or false" >&2; exit 1 ;; esac
-  if [ -z "$mapping" ]; then
+  case "$pick_mapping" in true|false) ;; *) echo "pick_mapping must be true or false" >&2; exit 1 ;; esac
+  # The j picker already resolved the load mode. Direct calls still choose after the dump.
+  if [ -z "$mapping" ] && [ "$pick_mapping" = true ]; then
     mapping_list=$(python3 "{{MYSQLSH_LOAD_PY}}" --list-mappings "$indir")
     no_mapping="[매핑 없이 일반 적재]"
     [ "$interactive" = false ] || no_mapping="[새 매핑 만들기]"
@@ -633,8 +667,11 @@ mysqlsh-load host user port="3306" threads="4" target_schema="" on_exist="error"
     # make the caller pick: ignore (keep the data) or force_drop=true (knowingly
     # empty the tables).
     ddl_only_dump=false
-    if [ -f "$indir/@.json" ] && python3 -c "import json,sys; sys.exit(0 if json.load(open('$indir/@.json')).get('options',{}).get('ddlOnly') else 1)" 2>/dev/null; then
-      ddl_only_dump=true
+    if [ "{{on_exist}}" = drop ]; then
+      ddl_only_dump=$(python3 -c 'import json,sys; print("true" if json.load(open(sys.argv[1])).get("options",{}).get("ddlOnly") else "false")' "$indir/@.json") || {
+        echo "덤프 정보를 확인할 수 없어 DROP을 중단합니다: $indir/@.json" >&2
+        exit 1
+      }
     fi
 
     case "{{on_exist}}" in
@@ -686,7 +723,7 @@ mysqlsh-load host user port="3306" threads="4" target_schema="" on_exist="error"
     exit 1
   fi
   if grep -qx 'Mapped load cancelled' "$load_log"; then
-    echo "매핑 적재 취소 (데이터 변경 없음)"; exit 0
+    echo "매핑 적재 취소 (데이터 변경 없음)"; [ "${J_PICKER:-}" != 1 ] || exit 130; exit 0
   fi
   if [ -n "$mapping" ] || [ "$interactive" = true ] || [ "$clear_target" = true ]; then
     python3 "{{MYSQLSH_LOAD_PY}}" --check-log "$load_log" "$duplicates" "$diagnostic_log"
@@ -703,7 +740,7 @@ mysqlsh-load host user port="3306" threads="4" target_schema="" on_exist="error"
 # hint: dry_run: true to select/validate/save without importing data
 # hint: clear_target: true면 선택한 타깃 테이블 전체를 비우고 적재 (기본 false)
 [group('mysqlsh')]
-mysqlsh-load-map host user port="3306" threads="4" target_schema="" mapping="" duplicates="error" dry_run="false" clear_target="false": (mysqlsh-load host user port threads target_schema "error" "false" mapping duplicates dry_run "true" clear_target)
+mysqlsh-load-map host user port="3306" threads="4" target_schema="" mapping="" duplicates="error" dry_run="false" clear_target="false" pick_mapping="true" indir="": (mysqlsh-load host user port threads target_schema "error" "false" mapping duplicates dry_run "true" clear_target pick_mapping indir)
 
 # hint: host: e.g. <host from ~/.config/mysql/hosts>
 # hint: user: e.g. <db user>
@@ -770,6 +807,97 @@ mysqlsh-load-rename-table host user indir target_schema source_table target_tabl
   cleanup_temp_schema
   trap - ERR
   echo "Loaded {{indir}} into {{target_schema}}.{{target_table}} via temp schema $temp_schema"
+
+# 큰 .sql 파일(한 줄에 문장 하나)을 mysql 에 통째로 흘려보낸다. batch 줄마다 COMMIT, 에러가 나면 그 줄에서 멈추고 이어서 돌릴 줄을 알려 준다.
+# dry 는 트랜잭션 지원 테이블에서 첫 배치 DML을 실행한 뒤 ROLLBACK. execute 는 실제 반영 — 확인 문구 입력 (PROD · 로컬 터널은 'PROD').
+# 쓰기는 writer 에서만 된다 (innodb_read_only 면 중단). 요약은 UPDATE 의 "Rows matched" 줄만 센다.
+# shortcut: 문장이 한 줄에 하나여야 한다 (주석 · 여러 줄 문장은 거부), 실행 기록 파일은 남기지 않는다 — 필요하면 purge 의 logdir 방식으로 올릴 것.
+# hint: file: 실행할 .sql 파일 (문장은 ; 로 끝나는 한 줄)
+# hint: target: hosts 라벨 또는 호스트명 (비우면 목록에서 선택)
+# hint: mode: dry | execute
+# hint: batch: 몇 줄마다 COMMIT 할지
+# hint: from: 이어서 돌릴 파일 줄 번호 (실패했을 때 안내된 값)
+[group('mysql')]
+mysql-run-file file target="" mode="dry" batch="1000" from="1":
+  #!/usr/bin/env bash
+  set -euo pipefail
+  HOSTS_FILE="{{HOSTS_FILE}}"
+  {{MYSQL_CONNECT}}
+  file={{quote(file)}}; target={{quote(target)}}; mode={{quote(mode)}}; batch={{quote(batch)}}; from={{quote(from)}}
+  file="${file/#\~/$HOME}"
+  [ -f "$file" ] || { echo "✗ 파일이 없다: $file" >&2; exit 1; }
+  [[ "$mode" == dry || "$mode" == execute ]] || { echo "✗ mode 는 dry | execute" >&2; exit 1; }
+  [[ "$batch" =~ ^[1-9][0-9]*$ && "$from" =~ ^[1-9][0-9]*$ ]] || { echo "✗ batch · from 은 1 이상의 정수" >&2; exit 1; }
+  # Keep physical line numbers stable. Strip quoted values before checking
+  # delimiters. Reject ambiguous escapes in dry mode rather than guessing SQL mode.
+  LC_ALL=C awk -v mode="$mode" '
+    /^[[:space:]]*$/ {next}
+    {
+      stmt = tolower($0)
+      unsafe = (mode == "dry" && (stmt ~ /\\/ || stmt !~ /^[[:space:]]*(insert|update|delete|replace)[[:space:]]/))
+      gsub(/\047([^\047]|\047\047)*\047|"([^"]|"")*"|`[^`]*`/, "x", stmt)
+      if (unsafe || stmt !~ /;[[:space:]]*$/ || stmt ~ /;.*;/ ||
+          stmt ~ /\/\*|--[[:space:]]|#/ || (mode == "dry" && stmt ~ /[\047"`]/)) {
+        printf "%d:%.120s\n", NR, $0 > "/dev/stderr"; exit 1
+      }
+    }' "$file" || {
+      echo "한 줄에 SQL 한 문장만 지원합니다. dry는 역슬래시 없는 INSERT, UPDATE, DELETE, REPLACE만 허용합니다." >&2
+      exit 1
+    }
+  total=$(awk 'END {print NR}' "$file")
+  (( from <= total )) || { echo "from($from)이 파일 줄 수($total)보다 큽니다." >&2; exit 1; }
+
+  raw=""
+  if [ -n "$target" ]; then
+    raw=$(awk -F: -v n="$target" '!/^#/ && $5 !~ /^pg|^postgres/ && (tolower($1)==tolower(n) || tolower($2)==tolower(n))' "$HOSTS_FILE")
+    [[ "$raw" != *$'\n'* ]] || { echo "여러 서버가 일치합니다. 고유한 호스트 라벨을 지정하세요." >&2; exit 1; }
+    [ -n "$raw" ] || { echo "✗ hosts 파일에 없는 라벨 · 호스트명: $target" >&2; exit 1; }
+  fi
+  setup_conn "host" "$raw" || exit 1
+  ro=$(run_sql -N -e "SELECT @@innodb_read_only")
+  echo ">> $label  ($host:$port as $user)  innodb_read_only=$ro" >&2
+  [ "$ro" = 0 ] || { echo "✗ 읽기 전용 인스턴스(reader)다 — writer 로 접속해야 한다" >&2; exit 1; }
+  prod=0; { grep -qiw prod <<<"$label" || [ "$host" = 127.0.0.1 ]; } && prod=1
+
+  if [ "$mode" = dry ]; then n=0; fin="ROLLBACK;"; lim=$batch; else n=$batch; fin="COMMIT;"; lim=2000000000; fi
+  run=$(( total - from + 1 )); (( run <= lim )) || run=$lim
+  tag=""; [ "$prod" = 1 ] && tag=" · PROD"
+  echo ">> $file · $from 줄부터 $run 줄 · $mode$tag" >&2
+  if [ "$mode" = dry ]; then
+    echo "Dry run · 첫 배치 실행 후 ROLLBACK (트랜잭션 지원 테이블 전용)" >&2
+  else
+    echo "Execute · $batch 줄마다 COMMIT" >&2
+  fi
+  if [ "$mode" = execute ]; then
+    want=RUN; [ "$prod" = 1 ] && want=PROD
+    read -r -p "실제로 반영한다 ($label · $run 줄). 계속하려면 '$want' 입력 : " ok </dev/tty
+    [ "$ok" = "$want" ] || { echo "✗ 확인 문구가 다르다 — 중단" >&2; exit 1; }
+  fi
+
+  err=$(mktemp); trap 'rm -f "$err"' EXIT
+  echo "== 결과 (Rows matched · Changed 별 줄 수) ==" >&2
+  set +e
+  tail -n +"$from" "$file" | head -n "$lim" \
+    | awk -v n="$n" -v fin="$fin" 'NR==1{printf "SET autocommit=0; "} {printf "%s%s\n", $0, (n && NR%n==0 ? " COMMIT;" : "")} END{print fin}' \
+    | run_sql -vvv 2>"$err" \
+    | awk -v tot="$run" '/^Rows matched/ { sub(/ +Warnings:.*/, ""); c[$0]++; if (++n % 1000 == 0) printf "  진행 %d/%d\n", n, tot > "/dev/stderr" } END { for (k in c) printf "%7d %s\n", c[k], k }' | sort -rn
+  rc=${PIPESTATUS[3]}
+  set -e
+  [ ! -s "$err" ] || cat "$err" >&2
+  if [ "$rc" -ne 0 ]; then
+    l=$(sed -nE 's/.* at line ([0-9]+).*/\1/p' "$err" | head -1)
+    if [ -n "$l" ]; then
+      echo "✗ 실패: 파일 $((from + l - 1)) 줄" >&2
+      if [ "$mode" = execute ]; then
+        next=$(( from + (l - 1) / batch * batch ))
+        echo "   $((next - 1)) 줄까지는 커밋됨. 이어서 :" >&2
+        printf '   just mysql-run-file %q %q execute %s %s\n' "$file" "$label" "$batch" "$next" >&2
+      fi
+    fi
+    exit 1
+  fi
+  if [ "$mode" = dry ]; then echo "✓ dry 끝 — $run 줄을 돌리고 ROLLBACK 요청 완료" >&2
+  else echo "✓ 끝 — $run 줄 반영 (COMMIT)" >&2; fi
 
 # MySQL 진단 (읽기 전용)
 
@@ -1422,15 +1550,20 @@ redshift-slow hours="24" top="20":
 ddb-list detail="false":
   #!/usr/bin/env bash
   set -euo pipefail
+  {{PICKER_UI}}
   {{DDB_PICK}}
   py="{{DDB_PYTHON}}"; builder="{{DDB_SCRIPT_DIR}}/create/dynamodb_builder.py"
   {{DDB_ACCOUNT}}
-  choose_account || exit 0
+  choose_account || ui_cancel
   echo ">> $AWS_PROFILE" >&2
+  detail={{quote(detail)}}
+  if [[ "${J_PICKER:-}" == 1 ]]; then
+    detail=$(ui_pick Output $'false\tNames · 테이블 이름만' $'true\tDetails · 건수, 크기, 과금 방식') || ui_cancel
+  fi
   color=1
   { [ -t 1 ] && [ -z "${NO_COLOR:-}" ]; } || color=0
 
-  if [ "{{detail}}" != "true" ]; then
+  if [ "$detail" != "true" ]; then
     # column(1)/pr(1) pad with tabs here, which renders unevenly; lay the names
     # out column-major with explicit padding instead. COLUMNS is a shell variable
     # and is not exported into the recipe, so ask the terminal directly.
@@ -1476,17 +1609,22 @@ ddb-list detail="false":
 ddb-describe table="" full="false":
   #!/usr/bin/env bash
   set -euo pipefail
+  {{PICKER_UI}}
   {{DDB_PICK}}
   py="{{DDB_PYTHON}}"; builder="{{DDB_SCRIPT_DIR}}/create/dynamodb_builder.py"
   {{DDB_ACCOUNT}}
-  choose_table "{{table}}" || exit 1
-  [ -n "$tbl" ] || exit 0
+  choose_table {{quote(table)}} || exit 1
+  [ -n "$tbl" ] || ui_cancel
+  full={{quote(full)}}
+  if [[ "${J_PICKER:-}" == 1 ]]; then
+    full=$(ui_pick Output $'false\tSummary · 키, 인덱스, 건수, 용량' $'true\tJSON · 전체 응답') || ui_cancel
+  fi
   raw=$(aws dynamodb describe-table --table-name "$tbl" --output json)
   # TTL lives behind its own API. Tolerate failure (e.g. missing permission) --
   # the ttl row is simply omitted rather than taking the whole recipe down.
   ttl=$(aws dynamodb describe-time-to-live --table-name "$tbl" --output json 2>/dev/null || printf '{}')
   raw=$(jq -n --argjson a "$raw" --argjson b "$ttl" '$a + $b')
-  if [ "{{full}}" = "true" ]; then
+  if [ "$full" = "true" ]; then
     printf '%s\n' "$raw" | jq '.'
     exit 0
   fi
@@ -1501,11 +1639,12 @@ ddb-describe table="" full="false":
 ddb-count table="":
   #!/usr/bin/env bash
   set -euo pipefail
+  {{PICKER_UI}}
   {{DDB_PICK}}
   py="{{DDB_PYTHON}}"; builder="{{DDB_SCRIPT_DIR}}/create/dynamodb_builder.py"
   {{DDB_ACCOUNT}}
-  choose_table "{{table}}" || exit 1
-  [ -n "$tbl" ] || exit 0
+  choose_table {{quote(table)}} || exit 1
+  [ -n "$tbl" ] || ui_cancel
 
   # ItemCount is free (refreshed roughly every 6 hours) and is usually enough.
   info=$(aws dynamodb describe-table --table-name "$tbl" --output json)
@@ -1578,25 +1717,27 @@ ddb-scan table="" limit="20" cols="" full="false":
 ddb-query table="" index="" pk="" sk="" limit="20" cols="" full="false":
   #!/usr/bin/env bash
   set -euo pipefail
+  {{PICKER_UI}}
   {{DDB_PICK}}
   py="{{DDB_PYTHON}}"; builder="{{DDB_SCRIPT_DIR}}/create/dynamodb_builder.py"
   {{DDB_ACCOUNT}}
   base_marker="(base table)"
 
-  choose_table "{{table}}" || exit 1
-  [ -n "$tbl" ] || exit 0
+  choose_table {{quote(table)}} || exit 1
+  [ -n "$tbl" ] || ui_cancel
+  full={{quote(full)}}
 
   # One describe-table call supplies both the index list and every key schema.
   schema=$(aws dynamodb describe-table --table-name "$tbl" --output json)
 
-  idx="{{index}}"
+  idx={{quote(index)}}
   if [ -z "$idx" ]; then
     idx_list=$(printf '%s' "$schema" | jq -r '
       ((.Table.GlobalSecondaryIndexes // []) + (.Table.LocalSecondaryIndexes // []))
       | .[].IndexName')
     if [ -n "$idx_list" ]; then
       idx=$(printf '%s\n%s\n' "$base_marker" "$idx_list" | pick_or_type "index")
-      [ -n "$idx" ] || exit 0
+      [ -n "$idx" ] || ui_cancel
     else
       idx="$base_marker"
     fi
@@ -1621,17 +1762,32 @@ ddb-query table="" index="" pk="" sk="" limit="20" cols="" full="false":
   # Prompt only with a terminal on stdin. Without the [ -t 0 ] guard a piped or
   # redirected run hits EOF, `read` returns non-zero, and set -e kills the recipe
   # with no message -- so passing sk="" to mean "skip" did not work.
-  pkv="{{pk}}"
-  if [ -z "$pkv" ] && [ -t 0 ]; then
+  pkv={{quote(pk)}}
+  if [ -z "$pkv" ] && { [ -t 0 ] || [[ "${J_PICKER:-}" == 1 ]]; }; then
     read -rp "$pk_name (partition key, type $(attr_type "$pk_name")): " pkv || pkv=""
   fi
   [ -n "$pkv" ] || { echo "Partition key value is required (3rd argument: pk)" >&2; exit 1; }
 
-  skv="{{sk}}"
-  if [ -z "$skv" ] && [ -n "$sk_name" ] && [ -t 0 ]; then
-    read -rp "$sk_name (sort key, type $(attr_type "$sk_name"), empty = skip): " skv || skv=""
+  skv={{quote(sk)}}
+  if [ -z "$skv" ] && [ -n "$sk_name" ] && { [ -t 0 ] || [[ "${J_PICKER:-}" == 1 ]]; }; then
+    read -rp "$sk_name (sort key, type $(attr_type "$sk_name"), empty = skip): " skv || ui_cancel
   fi
 
+  limit={{quote(limit)}}; cols={{quote(cols)}}
+  if [[ "${J_PICKER:-}" == 1 ]]; then
+    output=$(ui_pick Output $'table\tTable · 최대 20개' $'json\tJSON · 최대 20개' $'edit\tSettings · 건수와 표시할 컬럼 지정') || ui_cancel
+    case "$output" in
+      json) full=true ;;
+      edit)
+        read -r -p "Limit [20] > " value || ui_cancel
+        limit="${value:-20}"
+        [[ "$limit" =~ ^[1-9][0-9]*$ ]] || { echo "Limit은 양의 정수여야 합니다." >&2; exit 1; }
+        full=$(ui_pick Output $'false\tTable' $'true\tJSON') || ui_cancel
+        if [[ "$full" == false ]]; then
+          read -r -p "Columns (쉼표로 구분, Enter 자동) > " cols || ui_cancel
+        fi ;;
+    esac
+  fi
   # #aliases avoid clashing with DynamoDB reserved words (name, status, id...).
   cond='#pk = :pk'
   names=$(jq -n --arg pn "$pk_name" '{"#pk": $pn}')
@@ -1647,21 +1803,21 @@ ddb-query table="" index="" pk="" sk="" limit="20" cols="" full="false":
     --key-condition-expression "$cond"
     --expression-attribute-names "$names"
     --expression-attribute-values "$vals"
-    --limit "{{limit}}"
+    --limit "$limit"
   )
   [ "$idx" = "$base_marker" ] || args+=(--index-name "$idx")
 
   if [ "$idx" = "$base_marker" ]; then label="$tbl"; else label="$tbl [$idx]"; fi
   echo ">> query $label: $cond" >&2
   out=$(aws dynamodb query "${args[@]}" --output json)
-  if [ "{{full}}" = "true" ]; then
+  if [ "$full" = "true" ]; then
     printf '%s\n' "$out" | jq '.'
     exit 0
   fi
   color=1
   { [ -t 1 ] && [ -z "${NO_COLOR:-}" ]; } || color=0
   printf '%s\n' "$out" \
-    | jq -r --arg COLS "{{cols}}" --argjson MAXC 6 --argjson W 999 '{{DDB_ITEMS_JQ}}' \
+    | jq -r --arg COLS "$cols" --argjson MAXC 6 --argjson W 999 '{{DDB_ITEMS_JQ}}' \
     | COLOR="$color" CELL=24 python3 "{{TABLE_PY}}"
 
 # 용량 모드 / RCU·WCU 조회 및 변경. rcu=1 짜리 테이블을 전체 scan 하면
@@ -1792,20 +1948,27 @@ ddb-export table="" bucket="" prefix="":
 ddb-create config="" env="" execute="false":
   #!/usr/bin/env bash
   set -euo pipefail
+  {{PICKER_UI}}
   {{DDB_PICK}}
   dir="{{DDB_SCRIPT_DIR}}/create"
   py="{{DDB_PYTHON}}"
   builder="$dir/dynamodb_builder.py"
   {{DDB_ACCOUNT}}
-  cfg="{{config}}"
-  execute="{{execute}}"
-  index=$(ddb_index) || exit 1; trap 'rm -f "$index"' EXIT
+  cfg={{quote(config)}}
+  envs={{quote(env)}}
+  execute={{quote(execute)}}
+  created=false
   from_marker="[기존 테이블에서 시작]"
   new_marker="[빈 기본값]"
   if [ -z "$cfg" ]; then
     cfg=$( { echo "$from_marker"; echo "$new_marker"; find "$dir" -maxdepth 1 -name '*.yaml' | sort; } | pick_or_type "config")
-    [ -n "$cfg" ] || exit 0
+    [ -n "$cfg" ] || ui_cancel
   fi
+
+  if [[ "${J_PICKER:-}" == 1 ]]; then
+    read -r -p "Environment (쉼표로 구분, Enter 기본값) > " envs || ui_cancel
+  fi
+  index=$(ddb_index) || exit 1; trap 'rm -f "$index"' EXIT
 
   # 새 설정: 기존 테이블의 키·GSI·처리량·태그로 시작하거나, 기본값(<이름><ENV>,
   # 물어본 PK/SK/GSI -- Enter 면 id/createdAt 에 GSI 없음, PAY_PER_REQUEST)으로 시작한다. 같은 이름의 YAML 이 있으면 덮어쓰지
@@ -1813,14 +1976,14 @@ ddb-create config="" env="" execute="false":
   if [ "$cfg" = "$from_marker" ] || [ "$cfg" = "$new_marker" ]; then
     new_args=()
     if [ "$cfg" = "$from_marker" ]; then
-      picked=$(pick_source "$index"); [ -n "$picked" ] || exit 0
+      picked=$(pick_source "$index"); [ -n "$picked" ] || ui_cancel
       src_profile=$(printf '%s' "$picked" | cut -f1); src=$(printf '%s' "$picked" | cut -f2)
       name=$(just --justfile "{{justfile()}}" _ddb-suggest "$src" "$index" | pick_or_type "new table")
       new_args+=(--from-table "$src" --from-profile "$src_profile")
     else
       read -rp "테이블 기본명 (예: Orders -> OrdersDEV): " name
     fi
-    [ -n "$name" ] || exit 0
+    [ -n "$name" ] || ui_cancel
     # 빈 기본값이면 키를 묻는다. 같은 이름의 설정이 이미 있으면 그 키를 보여주고 그대로
     # 쓸지 다시 입력할지 고르게 한다 -- 예전에는 조용히 기존 파일을 써서, 키를 정하려고
     # [빈 기본값] 을 골랐는데 묻지도 않고 옛 키(id/createdAt)로 테이블이 만들어졌다.
@@ -1834,7 +1997,7 @@ ddb-create config="" env="" execute="false":
         echo ">> 같은 이름의 설정이 이미 있습니다: $epath" >&2
         echo ">>   키: $ekeys" >&2
         choice=$(printf '%s\n' "[이 설정 그대로 사용]" "[키 다시 입력 (덮어쓰기)]" | pick_or_type "existing config")
-        [ -n "$choice" ] || exit 0
+        [ -n "$choice" ] || ui_cancel
         if [ "$choice" = "[키 다시 입력 (덮어쓰기)]" ]; then ask_keys=true; new_args+=(--force); fi
       else
         ask_keys=true
@@ -1856,28 +2019,34 @@ ddb-create config="" env="" execute="false":
         prompt="GSI 이름 (더 없으면 Enter): "
       done
     fi
-    [ -n "{{env}}" ] && new_args+=(--env "{{env}}")
+    [ -n "$envs" ] && new_args+=(--env "$envs")
     res=$("$py" "$builder" --new "$name" ${new_args[@]+"${new_args[@]}"} | tail -1)
     cfg="${res#* }"
     case "$res" in
       CREATED\ *) echo ">> 새 설정 생성: $cfg  (키·환경을 확인하고 필요하면 고친 뒤 execute=true 로 다시 실행)" >&2
-                  execute=false ;;
+                  execute=false; created=true ;;
       EXISTS\ *)  echo ">> 이미 있는 설정을 씁니다 (덮어쓰지 않음): $cfg" >&2 ;;
       *)          echo "설정 생성 실패: $res" >&2; exit 1 ;;
     esac
   fi
   [ -f "$cfg" ] || { echo "No such config: $cfg" >&2; exit 1; }
 
-  env_args=(); [ -n "{{env}}" ] && env_args+=(--env "{{env}}")
+  env_args=(); [ -n "$envs" ] && env_args+=(--env "$envs")
   # 만들 테이블마다 계정을 고른다 (환경 -> 프로파일)
-  mapfile -t targets < <("$py" "$builder" "$cfg" --targets ${env_args[@]+"${env_args[@]}"})
+  target_rows=$("$py" "$builder" "$cfg" --targets ${env_args[@]+"${env_args[@]}"}) || exit 1
+  [[ -n "$target_rows" ]] || { echo "생성할 테이블이 없습니다." >&2; exit 1; }
+  mapfile -t targets <<< "$target_rows"
   map=""
   for tgt in "${targets[@]}"; do
     e="${tgt%%$'\t'*}"; t="${tgt#*$'\t'}"
-    p=$(pick_profile "$e" "$t" "$index"); [ -n "$p" ] || exit 0
+    p=$(pick_profile "$e" "$t" "$index"); [ -n "$p" ] || ui_cancel
+    echo "$t · $p" >&2
     map+="$e=$p,"
   done
 
+  if [[ "${J_PICKER:-}" == 1 && "$created" == false ]]; then
+    execute=$(ui_action) || ui_cancel
+  fi
   args=(--profiles "${map%,}")
   [ "$execute" = "true" ] && args+=(--execute)
   "$py" "$builder" "$cfg" "${args[@]}" ${env_args[@]+"${env_args[@]}"}
@@ -1893,28 +2062,36 @@ ddb-create config="" env="" execute="false":
 ddb-add-gsi table="" execute="false":
   #!/usr/bin/env bash
   set -euo pipefail
+  {{PICKER_UI}}
   {{DDB_PICK}}
   py="{{DDB_PYTHON}}"
   builder="{{DDB_SCRIPT_DIR}}/create/dynamodb_builder.py"
   {{DDB_ACCOUNT}}
   index=$(ddb_index) || exit 1; trap 'rm -f "$index"' EXIT
-  picked=$(pick_source "$index" "{{table}}")
+  table={{quote(table)}}
+  picked=$(pick_source "$index" "$table")
   if [ -z "$picked" ]; then
-    [ -n "{{table}}" ] && { echo "테이블을 찾지 못했습니다: {{table}}" >&2; exit 1; }
-    exit 0
+    [ -n "$table" ] && { echo "테이블을 찾지 못했습니다: $table" >&2; exit 1; }
+    ui_cancel
   fi
   profile=$(printf '%s' "$picked" | cut -f1); tbl=$(printf '%s' "$picked" | cut -f2)
 
   "$py" "$builder" --show-table "$tbl" "$profile" >&2
   echo ">> 키 타입: S=문자열  N=숫자  B=바이너리 (생략하면 S)" >&2
   read -rp "GSI 이름: " gname
-  [ -n "$gname" ] || exit 0
+  [ -n "$gname" ] || ui_cancel
   read -rp "  GSI PK 이름[:타입]: " gpk
+  [ -n "$gpk" ] || ui_cancel
   read -rp "  GSI SK 이름[:타입] (없으면 -) [-]: " gsk
   read -rp "  projection [ALL] (ALL | KEYS_ONLY | INCLUDE:속성,...): " gproj
 
   args=(--add-gsi-live "$tbl" "$profile" --gsi "$gname" "$gpk" "${gsk:--}" "${gproj:-ALL}")
-  [ "{{execute}}" = "true" ] && args+=(--execute)
+  execute={{quote(execute)}}
+  if [[ "${J_PICKER:-}" == 1 ]]; then
+    echo "AWS Profile · $profile | Table · $tbl | GSI · $gname | PK · $gpk | SK · ${gsk:--} | Projection · ${gproj:-ALL}" >&2
+    execute=$(ui_action) || ui_cancel
+  fi
+  [ "$execute" = "true" ] && args+=(--execute)
   "$py" "$builder" "${args[@]}"
 
 # hint: source_table: 복사할 원본 테이블 (비우면 fzf로 선택)
@@ -2250,32 +2427,47 @@ mysql-check-users input_sql="users_sanitized.sql":
 # hint: source_user: e.g. <db user>
 # hint: raw_sql: intermediate raw grants file
 # hint: sanitized_sql: final Aurora-compatible output file
-# note: pick users to dump via fzf (Tab = multi-select); Enter with none selected = all users
-
+# note: choose ALL USERS explicitly. Empty results and Esc never export grants.
 [group('mysql')]
-mysql-dump-users source_host source_user raw_sql="users_raw.sql" sanitized_sql="users_sanitized.sql":
+mysql-dump-users source_host source_user raw_sql="users_raw.sql" sanitized_sql="users_sanitized.sql" port="3306":
   #!/usr/bin/env bash
   set -euo pipefail
-
-  pw=$(security find-generic-password -s "mysql-db-connect" -a "{{source_user}}" -w 2>/dev/null || true)
-  [ -z "$pw" ] && { echo "Keychain에 비밀번호 없음 (account={{source_user}})" >&2; exit 1; }
-
-  echo "[1/3] Selecting users from {{source_host}}..."
-  mapfile -t picked < <(MYSQL_PWD="$pw" mysql -h "{{source_host}}" -u "{{source_user}}" -Nse \
-    "SELECT CONCAT(user,'@',host) FROM mysql.user \
-     WHERE user NOT IN ('rdsadmin','mysql.session','mysql.sys','mysql.infoschema') \
-     ORDER BY user, host" \
-    | fzf --multi --prompt="dump users (Tab=multi, empty=all)> " --height=60% --scheme=default)
-
+  {{PICKER_UI}}
+  host={{quote(source_host)}}; user={{quote(source_user)}}; port={{quote(port)}}
+  raw_sql={{quote(raw_sql)}}; sanitized_sql={{quote(sanitized_sql)}}
+  pw=$(security find-generic-password -s "mysql-db-connect" -a "$user" -w 2>/dev/null || true)
+  [ -n "$pw" ] || { echo "Keychain에 비밀번호가 없습니다 ($user)." >&2; exit 1; }
+  users=$(MYSQL_PWD="$pw" mysql -h "$host" -P "$port" -u "$user" -Nse \
+    "SELECT CONCAT(user,'@',host) FROM mysql.user WHERE user NOT IN ('rdsadmin','mysql.session','mysql.sys','mysql.infoschema') ORDER BY user, host")
+  [[ -n "$users" ]] || { echo "선택할 계정이 없습니다." >&2; exit 1; }
+  all="[ALL USERS]"
+  selection=$(printf '%s\n' "$users" "$all" |
+    fzf --multi --prompt="dump users> " --height=60% --scheme=default --no-sort) || ui_cancel
+  [[ -n "$selection" ]] || ui_cancel
   only_args=()
-  if [ "${#picked[@]}" -gt 0 ]; then
-    only=$(IFS=,; printf '%s' "${picked[*]}")
-    only_args=(--only "$only")
-    echo "  selected: ${#picked[@]} user(s)"
-  else
-    echo "  no selection -> dumping ALL users"
+  if [[ "$selection" != "$all" ]]; then
+    if grep -Fqx "$all" <<< "$selection" || [[ "$selection" == *,* ]]; then
+      echo "ALL USERS는 단독으로 선택하세요. 쉼표가 포함된 계정은 지원하지 않습니다." >&2; exit 1
+    fi
+    only_args=(--only "${selection//$'\n'/,}")
   fi
-
+  printf 'Source %s@%s:%s\nUsers  %s\nOutput %s · %s\n' "$user" "$host" "$port" "$selection" "$raw_sql" "$sanitized_sql"
+  if [[ "${J_PICKER:-}" == 1 ]]; then
+    action=$(ui_pick Action $'dump\tDump · 계정과 권한 내보내기' $'edit\tSettings · 출력 경로 변경') || ui_cancel
+    if [[ "$action" == edit ]]; then
+      read -r -p "Raw SQL [$raw_sql] > " value || ui_cancel
+      raw_sql="${value:-$raw_sql}"
+      read -r -p "Sanitized SQL [$sanitized_sql] > " value || ui_cancel
+      sanitized_sql="${value:-$sanitized_sql}"
+    fi
+  fi
+  if [[ "$raw_sql" == "$sanitized_sql" || "$raw_sql" -ef "$sanitized_sql" ]]; then
+    echo "출력 파일은 서로 달라야 합니다." >&2; exit 1
+  fi
+  if [[ "${J_PICKER:-}" == 1 && ( -e "$raw_sql" || -e "$sanitized_sql" ) ]]; then
+    ui_confirm "기존 파일을 덮어쓸까요? $raw_sql · $sanitized_sql"
+  fi
+  umask 077
   echo "  Dumping grants..."
   # --password=... would put the password in argv, where any user on the box can
   # read it out of `ps`. pt-show-grants supports --defaults-file (-F), so use the
@@ -2284,47 +2476,47 @@ mysql-dump-users source_host source_user raw_sql="users_raw.sql" sanitized_sql="
   chmod 600 "$cnf"
   trap 'rm -f "$cnf"' EXIT
   printf '[client]\npassword=%s\n' "$pw" > "$cnf"
-  pt-show-grants --defaults-file="$cnf" --host="{{source_host}}" --user="{{source_user}}" ${only_args[@]+"${only_args[@]}"} > "{{raw_sql}}"
-  echo "  Written: {{raw_sql}}"
+  pt-show-grants --defaults-file="$cnf" --host="$host" --port="$port" --user="$user" ${only_args[@]+"${only_args[@]}"} > "$raw_sql"
+  echo "  Written: $raw_sql"
 
   echo "[2/3] Sanitizing for Aurora/RDS..."
-  python3 "{{SANITIZE_SCRIPT}}" "{{raw_sql}}" "{{sanitized_sql}}"
-  echo "  Written: {{sanitized_sql}}"
+  python3 "{{SANITIZE_SCRIPT}}" "$raw_sql" "$sanitized_sql"
+  echo "  Written: $sanitized_sql"
 
   echo "[3/3] Checking for leftover issues..."
   issues=0
-  if grep -qE 'rdsadmin|mysql\.session|mysql\.sys|mysql\.infoschema|rds_superuser_role' "{{sanitized_sql}}"; then
+  if grep -qE 'rdsadmin|mysql\.session|mysql\.sys|mysql\.infoschema|rds_superuser_role' "$sanitized_sql"; then
     echo "  [WARN] internal/system accounts found:"
-    grep -nE 'rdsadmin|mysql\.session|mysql\.sys|mysql\.infoschema|rds_superuser_role' "{{sanitized_sql}}"
+    grep -nE 'rdsadmin|mysql\.session|mysql\.sys|mysql\.infoschema|rds_superuser_role' "$sanitized_sql"
     issues=$((issues + 1))
   fi
-  if grep -qE '^ALTER USER .* DEFAULT ROLE ' "{{sanitized_sql}}"; then
+  if grep -qE '^ALTER USER .* DEFAULT ROLE ' "$sanitized_sql"; then
     echo "  [WARN] inline DEFAULT ROLE in ALTER USER:"
-    grep -nE '^ALTER USER .* DEFAULT ROLE ' "{{sanitized_sql}}"
+    grep -nE '^ALTER USER .* DEFAULT ROLE ' "$sanitized_sql"
     issues=$((issues + 1))
   fi
-  if grep -qE 'SUPER|SYSTEM_VARIABLES_ADMIN|SESSION_VARIABLES_ADMIN|BINLOG_ADMIN|ROLE_ADMIN|SET_USER_ID|FILE|SHUTDOWN' "{{sanitized_sql}}"; then
+  if grep -qE 'SUPER|SYSTEM_VARIABLES_ADMIN|SESSION_VARIABLES_ADMIN|BINLOG_ADMIN|ROLE_ADMIN|SET_USER_ID|FILE|SHUTDOWN' "$sanitized_sql"; then
     echo "  [WARN] risky privileges found:"
-    grep -nE 'SUPER|SYSTEM_VARIABLES_ADMIN|SESSION_VARIABLES_ADMIN|BINLOG_ADMIN|ROLE_ADMIN|SET_USER_ID|FILE|SHUTDOWN' "{{sanitized_sql}}"
+    grep -nE 'SUPER|SYSTEM_VARIABLES_ADMIN|SESSION_VARIABLES_ADMIN|BINLOG_ADMIN|ROLE_ADMIN|SET_USER_ID|FILE|SHUTDOWN' "$sanitized_sql"
     issues=$((issues + 1))
   fi
   if [ "$issues" -eq 0 ]; then
     echo "  OK — no issues found"
   fi
 
-  raw_abs=$(cd "$(dirname "{{raw_sql}}")" && printf '%s/%s' "$(pwd)" "$(basename "{{raw_sql}}")")
-  san_abs=$(cd "$(dirname "{{sanitized_sql}}")" && printf '%s/%s' "$(pwd)" "$(basename "{{sanitized_sql}}")")
-  raw_size=$(du -h "{{raw_sql}}" | cut -f1)
-  san_size=$(du -h "{{sanitized_sql}}" | cut -f1)
-  raw_users=$(grep -cE '^CREATE USER' "{{raw_sql}}" || true)
-  san_users=$(grep -cE '^CREATE USER' "{{sanitized_sql}}" || true)
-  san_roles=$(grep -cE '^CREATE ROLE' "{{sanitized_sql}}" || true)
-  san_defrole=$(grep -cE '^SET DEFAULT ROLE' "{{sanitized_sql}}" || true)
+  raw_abs=$(cd "$(dirname "$raw_sql")" && printf '%s/%s' "$(pwd)" "$(basename "$raw_sql")")
+  san_abs=$(cd "$(dirname "$sanitized_sql")" && printf '%s/%s' "$(pwd)" "$(basename "$sanitized_sql")")
+  raw_size=$(du -h "$raw_sql" | cut -f1)
+  san_size=$(du -h "$sanitized_sql" | cut -f1)
+  raw_users=$(grep -cE '^CREATE USER' "$raw_sql" || true)
+  san_users=$(grep -cE '^CREATE USER' "$sanitized_sql" || true)
+  san_roles=$(grep -cE '^CREATE ROLE' "$sanitized_sql" || true)
+  san_defrole=$(grep -cE '^SET DEFAULT ROLE' "$sanitized_sql" || true)
   dropped=$(( raw_users - san_users ))
 
   echo ""
   echo "==================== DUMP SUMMARY ===================="
-  echo "  source     : {{source_user}}@{{source_host}}"
+  echo "  source     : $user@$host"
   echo "  raw grants : $raw_abs  ($raw_size, $raw_users users)"
   echo "  sanitized  : $san_abs  ($san_size)"
   echo "     users    : $san_users kept  ($dropped system/reserved dropped)"
@@ -2342,31 +2534,38 @@ mysql-dump-users source_host source_user raw_sql="users_raw.sql" sanitized_sql="
 # note: input SQL is picked via fzf (searches current dir for *.sql); none found -> type path
 
 [group('mysql')]
-[confirm("Import users into " + target_user + "@" + target_host + "?")]
-mysql-import-users target_host target_user:
+mysql-import-users target_host target_user input_sql="" port="3306":
   #!/usr/bin/env bash
   set -euo pipefail
-
-  mapfile -t sqls < <(find . -maxdepth 1 -type f -name '*.sql' 2>/dev/null | sed 's:^\./::' | sort)
-  if [ "${#sqls[@]}" -gt 0 ]; then
-    input_sql=$(printf '%s\n' "${sqls[@]}" | \
-      fzf --prompt="import sql> " --height=40% --scheme=default || true)
-  else
-    read -rp "sql file (경로 직접 입력): " input_sql
+  {{PICKER_UI}}
+  host={{quote(target_host)}}; user={{quote(target_user)}}; port={{quote(port)}}
+  input_sql={{quote(input_sql)}}
+  if [[ -z "$input_sql" ]]; then
+    shopt -s nullglob
+    sqls=(./*.sql)
+    if (( ${#sqls[@]} )); then
+      input_sql=$(printf '%s\n' "${sqls[@]}" | fzf --prompt="import sql> " --height=40% --scheme=default) || ui_cancel
+    else
+      read -rp "SQL file > " input_sql || ui_cancel
+    fi
   fi
-  [ -z "$input_sql" ] && exit 0
+  [[ -n "$input_sql" ]] || ui_cancel
   [ -f "$input_sql" ] || { echo "파일 없음: $input_sql" >&2; exit 1; }
+  sql_label="$input_sql"
+  [[ "$(dirname "$input_sql")" -ef . ]] && sql_label="${input_sql##*/}"
+  printf 'Host %s@%s:%s\nSQL  %s\n' "$user" "$host" "$port" "$sql_label"
+  ui_confirm "이 SQL 파일로 계정과 권한을 가져올까요?"
 
   # Keychain first, passed via MYSQL_PWD so it never lands in argv; prompt only
   # when there is no entry for this account. The dump recipes already do this --
   # this one used to prompt every time.
-  pw=$(security find-generic-password -s "mysql-db-connect" -a "{{target_user}}" -w 2>/dev/null || true)
+  pw=$(security find-generic-password -s "mysql-db-connect" -a "$user" -w 2>/dev/null || true)
   run_mysql() {
     if [ -n "$pw" ]; then MYSQL_PWD="$pw" mysql "$@"; else mysql --password "$@"; fi
   }
 
-  if run_mysql --host="{{target_host}}" --user="{{target_user}}" < "$input_sql"; then
-    echo "Imported: $input_sql -> {{target_user}}@{{target_host}}"
+  if run_mysql --host="$host" --port="$port" --user="$user" < "$input_sql"; then
+    echo "Imported: $input_sql -> $user@$host"
   else
     rc=$?
     echo "Import FAILED (exit $rc): $input_sql" >&2
@@ -2632,30 +2831,38 @@ mysql-binlog-extract-pos host user binlog start_position stop_position output=""
 pt-osc alter execute="false" chunk_size="1000" chunk_index="PRIMARY" max_load="Threads_running=100" sleep="0" history="false" resume="" no_check_alter="false" extra="":
   #!/usr/bin/env bash
   set -euo pipefail
+  {{PICKER_UI}}
   HOSTS_FILE="{{HOSTS_FILE}}"
-  selected=$(grep -v '^#' "$HOSTS_FILE" | grep -v '^$' | \
-    fzf --prompt="pt-osc host> " --height=40% --scheme=default || true)
-  [ -z "$selected" ] && exit 0
-  host=$(echo "$selected" | cut -d: -f2)
-  port=$(echo "$selected" | cut -d: -f3)
-  user=$(echo "$selected" | cut -d: -f4)
-  pw=$(security find-generic-password -s "mysql-db-connect" -a "$user" -w 2>/dev/null || true)
-  [ -z "$pw" ] && { echo "Keychain에 비밀번호 없음 (account=$user)" >&2; exit 1; }
-
-  database=$(MYSQL_PWD="$pw" mysql -h "$host" -P "$port" -u "$user" -Nse \
-    "SELECT schema_name FROM information_schema.schemata \
-     WHERE schema_name NOT IN ('mysql','sys','information_schema','performance_schema') \
-     ORDER BY schema_name" | \
-    fzf --prompt="pt-osc schema> " --height=40% --scheme=default || true)
-  [ -z "$database" ] && exit 0
-
-  table=$(MYSQL_PWD="$pw" mysql -h "$host" -P "$port" -u "$user" -D "$database" -Nse \
-    "SELECT table_name FROM information_schema.tables \
-     WHERE table_schema=DATABASE() AND table_type='BASE TABLE' \
-     ORDER BY table_name" \
-    | fzf --prompt="pt-osc table> " --height=60% --scheme=default || true)
-  [ -z "$table" ] && exit 0
-
+  {{MYSQL_CONNECT}}
+  raw=$(pick_host "pt-osc host") || ui_cancel
+  setup_conn "pt-osc host" "$raw" || exit 1
+  database=$(run_sql -Nse "SELECT schema_name FROM information_schema.schemata WHERE schema_name NOT IN ('mysql','sys','information_schema','performance_schema') ORDER BY schema_name" |
+    fzf --prompt="pt-osc schema> " --height=40% --scheme=default) || ui_cancel
+  [ -n "$database" ] || ui_cancel
+  table=$(run_sql -D "$database" -Nse "SELECT table_name FROM information_schema.tables WHERE table_schema=DATABASE() AND table_type='BASE TABLE' ORDER BY table_name" |
+    fzf --prompt="pt-osc table> " --height=60% --scheme=default) || ui_cancel
+  [ -n "$table" ] || ui_cancel
+  alter={{quote(alter)}}; execute={{quote(execute)}}
+  chunk_size={{quote(chunk_size)}}; chunk_index={{quote(chunk_index)}}; max_load={{quote(max_load)}}
+  pause={{quote(sleep)}}; history={{quote(history)}}; resume={{quote(resume)}}
+  no_check={{quote(no_check_alter)}}; extra={{quote(extra)}}
+  if [[ "${J_PICKER:-}" == 1 ]]; then
+    echo "Target · $user@$host:$port / $database.$table"
+    read -r -p "ALTER (예: ADD COLUMN memo VARCHAR(64)) > " alter || ui_cancel
+    [[ -n "$alter" ]] || ui_cancel
+    while true; do
+      action=$(ui_pick Action $'false\tDry run · 변경 계획 확인' $'true\tExecute · 스키마 변경' $'edit\tSettings · 청크, 부하, 재개 옵션') || ui_cancel
+      if [[ "$action" != edit ]]; then execute="$action"; break; fi
+      for key in chunk_size chunk_index max_load pause history resume no_check extra; do
+        read -r -p "$key [${!key}] > " val || ui_cancel
+        [[ -z "$val" ]] || printf -v "$key" '%s' "$val"
+      done
+    done
+  fi
+  [[ -n "$alter" && "$chunk_size" =~ ^[1-9][0-9]*$ ]] || exit 1
+  for flag in "$execute" "$history" "$no_check"; do
+    [[ "$flag" == true || "$flag" == false ]] || { echo "true 또는 false를 입력하세요." >&2; exit 1; }
+  done
   cnf=$(mktemp)
   chmod 600 "$cnf"
   trap 'rm -f "$cnf"' EXIT
@@ -2664,19 +2871,19 @@ pt-osc alter execute="false" chunk_size="1000" chunk_index="PRIMARY" max_load="T
   args=(
     --defaults-file="$cnf"
     --host="$host" --port="$port" --user="$user"
-    --alter="{{alter}}"
-    --chunk-size={{chunk_size}}
-    --chunk-index={{chunk_index}}
-    --max-load="{{max_load}}"
+    --alter="$alter"
+    --chunk-size="$chunk_size"
+    --chunk-index="$chunk_index"
+    --max-load="$max_load"
     --set-vars="innodb_lock_wait_timeout=1,lock_wait_timeout=1"
     --progress=time,30
   )
-  [ "{{sleep}}" != "0" ] && args+=(--sleep={{sleep}})
+  [ "$pause" != "0" ] && args+=(--sleep="$pause")
   # --resume can only continue a run that recorded itself, so it implies history.
-  { [ "{{history}}" = "true" ] || [ -n "{{resume}}" ]; } && args+=(--history)
-  [ -n "{{resume}}" ] && args+=(--resume={{resume}})
-  [ "{{no_check_alter}}" = "true" ] && args+=(--no-check-alter)
-  if [ "{{execute}}" = "true" ]; then
+  { [ "$history" = "true" ] || [ -n "$resume" ]; } && args+=(--history)
+  [ -n "$resume" ] && args+=(--resume="$resume")
+  [ "$no_check" = "true" ] && args+=(--no-check-alter)
+  if [ "$execute" = "true" ]; then
     # Keep the artifacts of a REAL run for manual inspection/cleanup, and because --resume needs
     # all three. A dry run has nothing worth keeping -- it never touched the original table -- and
     # measured: with these flags a dry run leaves _<tbl>_new behind, so the next dry run of the
@@ -2685,20 +2892,33 @@ pt-osc alter execute="false" chunk_size="1000" chunk_index="PRIMARY" max_load="T
   else
     args+=(--dry-run)
   fi
-  [ -n "{{extra}}" ] && args+=({{extra}})
+  if [[ -n "$extra" ]]; then
+    # Parse quoted options as data, without a second round of shell expansion.
+    parsed=$(python3 -c 'import shlex,sys; print("\n".join(shlex.split(sys.argv[1])))' "$extra")
+    mapfile -t extra_args <<< "$parsed"
+    for opt in "${extra_args[@]}"; do
+      case "$opt" in --exec*|--dry*|--no-dry*|--host*|--port*|--user*|-h*|-P*|-u*)
+        echo "대상과 실행 모드는 별도 옵션에서 지정하세요." >&2; exit 1 ;;
+      esac
+    done
+    args+=("${extra_args[@]}")
+  fi
 
   echo "target : ${database}.${table} on ${host}:${port}"
-  echo "alter  : {{alter}}"
-  [ -n "{{resume}}" ] && echo "resume : job_id {{resume}}"
-  [ "{{sleep}}" != "0" ] && echo "sleep  : {{sleep}}s per chunk"
-  if [ "{{execute}}" = "true" ]; then
-    if [ "{{history}}" = "true" ] || [ -n "{{resume}}" ]; then
+  echo "alter  : $alter"
+  [ -n "$resume" ] && echo "resume : job_id $resume"
+  [ "$pause" != "0" ] && echo "sleep  : ${pause}s per chunk"
+  if [ "$execute" = "true" ]; then
+    if [ "$history" = "true" ] || [ -n "$resume" ]; then
       echo "mode   : EXECUTE (progress in percona.pt_osc_history; note the job_id to --resume)"
     else
       echo "mode   : EXECUTE (no history -- pass history=true to make --resume possible)"
     fi
   else
     echo "mode   : DRY RUN - pass execute=true to apply"
+  fi
+  if [[ "$execute" == true ]]; then
+    ui_confirm "$user@$host:$port · $database.$table 에 위 ALTER를 적용할까요?"
   fi
   pt-online-schema-change "${args[@]}" D="$database",t="$table"
 

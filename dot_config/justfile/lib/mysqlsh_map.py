@@ -592,18 +592,18 @@ def interactive_plan(
             edit_all = True
     if not config["tables"]:
         raise Cancelled
-    duplicates = ui.choose(
-        "기존 행 처리",
-        [
-            ("error", "error: 빈 타깃에 적재 (clear_target=true면 먼저 비움)"),
-            ("skip", "skip: 중복 키 행 유지, 신규 행 추가"),
-            (
-                "replace",
-                "replace: 중복 키 행만 교체 (나머지 기존 행은 유지)",
-            ),
-        ],
-        default=duplicates,
-    )
+    if clear_target:
+        duplicates = "error"
+    else:
+        duplicates = ui.choose(
+            "기존 행 처리",
+            [
+                ("error", "error: 빈 타깃에 적재"),
+                ("skip", "skip: 중복 키 행 유지, 신규 행 추가"),
+                ("replace", "replace: 중복 키 행만 교체 (나머지 기존 행은 유지)"),
+            ],
+            default=duplicates,
+        )
     plan = build_plan(root, config, schema, threads, duplicates)
     preflight(plan, session, duplicates, clear_target=clear_target)
     ui.say(
