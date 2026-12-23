@@ -31,7 +31,7 @@
 )
 
 (defsrc
-  f1 f2 f3 f4 f5 f6 f7 f8 f9 f10 f11 f12
+  f1 f2 f3 f4 f5 f6 f7 f8 f9 f10 f11 f12 f18
   caps lctl a s d f g h ; x c v rmet rctl j k l i o m , .
 )
 
@@ -52,6 +52,11 @@
 )
 
 (defalias
+  ;; TOTEM은 M + 쉼표 조합을 펌웨어에서 먼저 F18로 변환한다.
+  totem_lang (switch
+               ((device-history 1 1)) f19 break
+               () f18 break)
+
   nav_home (multi (release-key lctl) home)
   nav_left (multi (release-key lctl) left)
   nav_end  (multi (release-key lctl) end)
@@ -70,12 +75,12 @@
 )
 
 (deflayer base
-  brdn brup _ _ _ _ prev pp next mute vold volu
+  brdn brup _ _ _ _ prev pp next mute vold volu @totem_lang
   caps lctl @a_hrm @s_hrm @d_hrm @f_hrm g h @scln_hrm x c v f19 f19 j k l i o m , .
 )
 
 (deflayer ctrl-nav
-  _ _ _ _ _ _ _ _ _ _ _ _
+  _ _ _ _ _ _ _ _ _ _ _ _ _
   _ _ _ _ _ _ @nav_home @nav_left @nav_end _ _ _ _ _ @nav_down @nav_up @nav_rght i o m , .
 )
 
